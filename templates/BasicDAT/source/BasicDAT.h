@@ -46,6 +46,7 @@ public:
 											void* reserved1) override;
 
 	virtual void		setupParameters(OP_ParameterManager* manager, void* reserved1) override;
+	virtual void		setParameterEnableStates(const OP_Inputs* inputs, OP_ParEnableState* parEnableState, void* reserved1) override;
 	virtual void		pulsePressed(const char* name, void* reserved1) override;
 
 private:

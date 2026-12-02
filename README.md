@@ -20,23 +20,25 @@ V2 compiles against the **CHOP API 10 / Common API 3** headers of TouchDesigner 
 synced from the installed `Samples/CPlusPlus` by `dev/sync_templates.py`; see `include/sdk_versions.json`) and
 warns when the running TouchDesigner ships a different SDK version.
 
-> **Release status (2.2.2, 2026-11-19).** `PluginBuilder_V2.tox` is the component to use: re-exported from a
-> live V2 session (the 2024 upstream `PluginBuilder.tox` is gone from the tree). The Python, CMake and templates
-> are covered by the unit tests, every non-CUDA template builds warning-free on MSVC 14.52, and the Plugin_FFT
-> cross-repo build passes. `dev/deploy.py` re-exports the `.tox` and checks that its `PluginBuilderExt` /
-> `PluginBuilderCore` / `CMakeBlocks` DATs are file-linked to `source/`. License: MIT
-> ([`LICENSE`](LICENSE)); vendored third-party material: [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
+> **Release status (2.3.0, 2026-12-02).** `PluginBuilder_V2.tox` is the component to use (the extension loads
+> `source/*.py` directly from `PluginBuilderDir/source` on disk, so Python updates take effect immediately; run
+> `dev/deploy.py` inside `dev/dev.toe` on your next TouchDesigner session to refresh the embedded fallback DATs inside
+> the `.tox`). The Python, CMake and templates are covered by 63 unit tests and GitHub Actions CI, all 9 templates
+> (including `CudaTOP` and `CudaPOP` on CUDA 13.5) build warning-free on MSVC 19.52, and the `Plugin_FFT` cross-repo
+> build + `ctest` pass with 0 warnings. License: MIT ([`LICENSE`](LICENSE)); vendored third-party material:
+> [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
 
 ## Requirements
 
 - **TouchDesigner** 2025.33230 (the build the headers were synced from; tested). Other 2025 builds should work —
-  `setParameterEnableStates` (Common API 3) occupies a former reserved vtable slot — but are untested; the extension
-  warns when the running TouchDesigner's SDK version differs. Commercial / pro / educational license (CPlusPlus
-  operators).
-- **Visual Studio** 2022 or 2026 with the *Desktop development with C++* workload (found automatically via `vswhere`).
-- **CMake** ≥ 3.21 and **Ninja** — the copies bundled with Visual Studio's *C++ CMake tools* component are
-  found automatically; otherwise put them on `PATH` or set the paths in `settings.ini`.
-- **Windows** x64. (Optional) CUDA Toolkit 12.x for the CUDA templates.
+  `setParameterEnableStates` (Common API 3) occupies a former reserved vtable slot — and `TDPlugin.cmake` already
+  supports TouchDesigner 2026's Python (`bin/include`, `bin/libs`, free-threaded `3.xxt`), OpenCV 5, and CUDA 13
+  layouts. Commercial / pro / educational license (CPlusPlus operators).
+- **Visual Studio** 2022 or 2026 with the *Desktop development with C++* workload (found automatically via a single
+  `vswhere -format json` call).
+- **CMake** ≥ 3.21 (tested through 4.4.4) and **Ninja** — the copies bundled with Visual Studio's *C++ CMake tools*
+  component are found automatically; otherwise put them on `PATH` or set the paths in `settings.ini`.
+- **Windows** x64. (Optional) CUDA Toolkit 12.x (TD 2025, VS 2022) or 13.x (TD 2026 / VS 2026) for the CUDA templates.
 
 ## Installation
 
@@ -51,8 +53,8 @@ warns when the running TouchDesigner ships a different SDK version.
 2. Enter a **Plugin Name** (letters, digits, `_`; it becomes the CMake target, class name and DLL name — the
    TouchDesigner opType is derived and validated automatically, e.g. `FFT` → `Fft`, with a collision check
    against built-in operators).
-3. Pick a **Plugin Template** (BasicCHOP, CHOPWithPythonClass, BasicDAT, CPUMemoryTOP, CudaTOP, SimpleShapesSOP,
-   SimpleShapesPOP, CudaPOP — discovered from `templates/*/template.json`).
+3. Pick a **Plugin Template** (`BasicCHOP`, `CHOPWithPythonClass`, `RealtimeCHOP`, `BasicDAT`, `CPUMemoryTOP`,
+   `CudaTOP`, `SimpleShapesSOP`, `SimpleShapesPOP`, `CudaPOP` — discovered from `templates/*/template.json`).
 4. **Create Plugin** generates
    - `PluginProjects/<Name>/CMakeLists.txt` (15 lines; includes `cmake/TDPlugin.cmake`), `plugin.json`,
      `CMakePresets.json`, `launch.vs.json`, `.vscode/` (attach-to-TouchDesigner + IntelliSense via
@@ -86,22 +88,26 @@ td_plugin_add_runtime_dll(MyPlugin "${SOME_DLL}")
 td_plugin_add_test(MyPlugin my_tests SOURCES tests/main.cpp)   # headless ctest target
 td_plugin_add_bench(MyPlugin my_bench SOURCES bench/main.cpp)
 ```
-See `cmake/TDPlugin.cmake` for the full list and the `TD_PLUGIN_WARNINGS` / `TD_PLUGIN_ASAN` options.
+See `cmake/TDPlugin.cmake` for the full list and the `TD_PLUGIN_WARNINGS` (`/W4 /permissive-` with SDK headers
+isolated as `SYSTEM` + `/external:W0`), `TD_PLUGIN_ASAN`, `TD_PLUGIN_UNICODE`, and
+`TD_CUDA_ALLOW_UNSUPPORTED_COMPILER` options.
 
 ## Visual Studio / VS Code
 
 - **Visual Studio**: open the project folder as a CMake project; `launch.vs.json` launches TouchDesigner with the
-  `.toe` under the debugger (turn *Compile On Update* off first so VS owns the build).
+  `.toe` under the debugger and `TOUCH_TEXT_CONSOLE=1` (turn *Compile On Update* off first so VS owns the build).
 - **VS Code**: `.vscode/launch.json` has *Attach to running TouchDesigner* (the hot-reload-friendly way) and
   *Launch TouchDesigner*; IntelliSense uses `build/compile_commands.json`.
 
 ## Development
 
 ```
-python -m unittest discover -s tests -v      # 53 headless tests (Core + the Ext against a fake TD surface)
-python dev/ci.py --all                       # + scaffold every template and build the non-CUDA ones
-python dev/ci.py --project ../Plugin_FFT/PluginProjects/FFT   # cross-repo: build + ctest the FFT CHOP in its build/ci tree
-python dev/sync_templates.py                 # resync SDK headers + templates from the installed TouchDesigner
+python -W error::ResourceWarning -m unittest discover -s tests -v   # 63 headless tests (Core + Ext fake TD)
+python dev/ci.py --all                                              # + scaffold every template & build non-CUDA
+python dev/ci.py --all --cuda                                       # + build CudaTOP and CudaPOP
+python dev/ci.py --template RealtimeCHOP --config RelWithDebInfo    # targeted config / --warnings / --asan
+python dev/ci.py --project ../Plugin_FFT/PluginProjects/FFT         # cross-repo: build + ctest in build/ci
+python dev/sync_templates.py                                        # resync SDK headers from installed TD
 ```
 `source/PluginBuilderCore.py` holds all TouchDesigner-independent logic (naming, settings, toolchain
 discovery, templates, manifests, diagnostics parsing, the build runner, hot-swap file replacement);

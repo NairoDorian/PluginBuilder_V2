@@ -40,6 +40,10 @@ struct DenormalGuard {
 
 // Wait-free single-producer / single-consumer handoff. Producer: fill back(), publish(). Consumer:
 // if (acquire()) use(front()). Exactly one producer thread and one consumer thread.
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable: 4324) // intentional alignas(64) padding to prevent false sharing
+#endif
 template <typename T>
 class TripleBuffer {
 public:
@@ -62,6 +66,9 @@ private:
     alignas(64) uint32_t m_back{ 2u };
     alignas(64) uint32_t m_front{ 0u };
 };
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
 
 // ---- the example DSP: a multichannel level meter ------------------------------------------------
 struct LevelParams {
@@ -126,8 +133,9 @@ struct Job {
     void fill(const float* const* chans, size_t nch, size_t n) {
         channels = nch; samples = n;
         if (data.size() < nch * n) data.resize(nch * n);     // warm-up only
+        if (n == 0) return;                                   // avoid memcpy/memset(nullptr, ..., 0) UB
         for (size_t c = 0; c < nch; ++c) {
-            if (chans[c]) std::memcpy(data.data() + c * n, chans[c], n * sizeof(float));
+            if (chans && chans[c]) std::memcpy(data.data() + c * n, chans[c], n * sizeof(float));
             else std::memset(data.data() + c * n, 0, n * sizeof(float));
         }
     }

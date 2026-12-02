@@ -11,7 +11,10 @@
       ],
       "cwd": "${workspaceRoot}/../../",
       "type": "exe",
-      "exe": "__TD_PATH__"
+      "exe": "__TD_PATH__",
+      "env": {
+        "TOUCH_TEXT_CONSOLE": "1"
+      }
     },
     {
       "name": "Launch __TD_PROJECT_NAME__.toe [Release]",
@@ -22,7 +25,10 @@
       ],
       "cwd": "${workspaceRoot}/../../",
       "type": "exe",
-      "exe": "__TD_PATH__"
+      "exe": "__TD_PATH__",
+      "env": {
+        "TOUCH_TEXT_CONSOLE": "1"
+      }
     },
     {
       "name": "Launch __TD_PROJECT_NAME__.toe [RelWithDebInfo]",
@@ -33,7 +39,10 @@
       ],
       "cwd": "${workspaceRoot}/../../",
       "type": "exe",
-      "exe": "__TD_PATH__"
+      "exe": "__TD_PATH__",
+      "env": {
+        "TOUCH_TEXT_CONSOLE": "1"
+      }
     }
   ]
 }

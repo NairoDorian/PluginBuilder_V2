@@ -84,6 +84,9 @@ class FakePar:
     def eval(self):
         return self.val
 
+    def pulse(self):
+        self.pulsed = getattr(self, 'pulsed', 0) + 1
+
 
 class ParAccessor:
     def __init__(self, owner):
@@ -265,6 +268,40 @@ class ExtMirrorTests(unittest.TestCase):
         self.assertTrue(any(s.startswith("Scale='mel'") for s in skipped), skipped)
         self.assertGreater(restored, 0)
 
+    def test_tuplet_size_change_recreates_mirror_par(self):
+        """2.3.0: changing a parameter's vector size (e.g. Float x1 -> Float x2) recreates the mirror."""
+        self.ext.sync_custom_parameters(force_rebuild=True)
+        self.assertEqual(len(self.owner.par.Gain.tuplet), 1)
+        loader = self.owner.op('plugin_loader')
+        spec_page = loader._pages[0]
+        loader.par.Gain.destroy()
+        spec_page.appendFloat('Gain', label='Gain XY', size=2)
+        self.ext.sync_custom_parameters(force_rebuild=False)
+        self.assertTrue(hasattr(self.owner.par, 'Gainx') and hasattr(self.owner.par, 'Gainy'))
+        self.assertEqual(len(self.owner.par.Gainx.tuplet), 2)
+        self.assertEqual(self.owner.par.Gainy.bindExpr, "me.op('plugin_loader').par.Gainy")
+
+    def test_on_par_pulse_schedules_enable_sync(self):
+        """2.3.0: pulsing a mirrored plugin pulse parameter forwards the pulse and schedules enable sync."""
+        self.ext.sync_custom_parameters(force_rebuild=True)
+        queued = []
+        self.mod.run = lambda *a, **k: queued.append((a, k))
+        self.ext._enable_sync_pending = False
+        self.ext.OnParPulse(self.owner.par.Reset)
+        self.assertEqual(getattr(self.owner.op('plugin_loader').par.Reset, 'pulsed', 0), 1)
+        self.assertEqual(len(queued), 1)
+
+    def test_bind_components_uses_par_mode_helper(self):
+        """2.3.0: _bind_components resolves ParMode via _par_mode() rather than bare global ParMode."""
+        saved_pm = self.mod.ParMode
+        del self.mod.ParMode
+        self.mod._par_mode = lambda: saved_pm
+        try:
+            self.ext.sync_custom_parameters(force_rebuild=True)
+        finally:
+            self.mod.ParMode = saved_pm
+        self.assertEqual(self.owner.par.Gain.mode, ParMode.BIND)
+
 
 class UnloadingLoader(FakeOp):
     """A loader whose custom parameters disappear while unloaded (so a reload needs no node recreate) and
@@ -375,6 +412,117 @@ class ExtBakeTests(unittest.TestCase):
         self.assertEqual((rebaked.nodeX, rebaked.nodeY), (777, -333))
         self.assertEqual([c.op for c in rebaked.inputConnectors[0].connections], [src])
         self.assertEqual([c.op for c in rebaked.outputConnectors[0].connections], [dst])
+
+
+class ExtBuildCallbacksTests(unittest.TestCase):
+    """2.3.0: cancelled jobs do not raise COMP errors; compile diagnostics print one per line."""
+
+    def _make_ext_with_stub_runner(self):
+        import io
+        from contextlib import redirect_stdout
+        mod = import_ext()
+        owner = FakeOp('PluginBuilder')
+        page = owner.appendCustomPage('Builder')
+        owner._pars['Pluginname'] = FakePar('Pluginname', 'Str', page)
+        owner.par.Pluginname.val = 'FFT'
+        owner._pars['Buildconfig'] = FakePar('Buildconfig', 'Menu', page)
+        owner.par.Buildconfig.val = 'Release'
+        ext = make_ext(mod, owner)
+        ext.plugin_projects_dir = 'PluginProjects'
+        ext.plugins_dir = '__Plugins__'
+        ext.settings = {'paths': {'PluginBuilderDir': 'C:/PB'}, 'options': {'ParallelJobs': ''}}
+        ext._last_configure_hash = None
+        ext._rebuild_after_current = False
+        ext.user_home = 'C:/Users/me'
+        errors, statuses = [], []
+        ext._set_error = errors.append
+        ext._set_status = statuses.append
+        ext._clear_errors = lambda: None
+        ext._publish_diagnostics = lambda _d: None
+        ext._schedule_poll = lambda: None
+        ext._ensure_runner = lambda: True
+
+        submitted = []
+
+        class StubRunner:
+            current_job = None
+
+            def pending_kinds(self):
+                return []
+
+            def submit(self, job):
+                submitted.append(job)
+                return job
+
+        ext.runner = StubRunner()
+        mod.project = types.SimpleNamespace(folder='C:/proj', name='demo.toe')
+        return ext, mod, submitted, errors, statuses, io, redirect_stdout
+
+    def test_cancelled_configure_test_install_never_set_error(self):
+        ext, mod, submitted, errors, statuses, _io, _redir = self._make_ext_with_stub_runner()
+        # Drive build_plugin, run_tests, install_plugin with temporary paths so their on_done callbacks register.
+        import tempfile
+        import shutil
+        d = tempfile.mkdtemp()
+        try:
+            mod.project = types.SimpleNamespace(folder=d, name='demo.toe')
+            proj = os.path.join(d, 'PluginProjects', 'FFT')
+            plug = os.path.join(d, '__Plugins__', 'FFT')
+            os.makedirs(proj, exist_ok=True)
+            os.makedirs(plug, exist_ok=True)
+            with open(os.path.join(proj, 'CMakeLists.txt'), 'w', encoding='utf-8') as f:
+                f.write('project(FFT)\n')
+            saved_cwd = os.getcwd()
+            os.chdir(d)
+            try:
+                ext.build_plugin(force=True)
+                ext.run_tests()
+                ext.install_plugin()
+            finally:
+                os.chdir(saved_cwd)
+            self.assertEqual(len(submitted), 3)
+            for job in submitted:
+                job.cancelled = True
+                job.returncode = -2
+                job.on_done(job)
+            self.assertEqual(errors, [])
+            self.assertTrue(any('cancelled' in s.lower() for s in statuses))
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
+    def test_compile_failure_prints_diagnostics_with_newlines(self):
+        ext, mod, submitted, errors, _statuses, io, redirect_stdout = self._make_ext_with_stub_runner()
+        import tempfile
+        import shutil
+        d = tempfile.mkdtemp()
+        try:
+            mod.project = types.SimpleNamespace(folder=d, name='demo.toe')
+            proj = os.path.join(d, 'PluginProjects', 'FFT')
+            os.makedirs(proj, exist_ok=True)
+            with open(os.path.join(proj, 'CMakeLists.txt'), 'w', encoding='utf-8') as f:
+                f.write('project(FFT)\n')
+            saved_cwd = os.getcwd()
+            os.chdir(d)
+            try:
+                ext.compile_plugin()
+            finally:
+                os.chdir(saved_cwd)
+            job = submitted[0]
+            job.returncode = 1
+            job.output = [
+                "C:/p/a.cpp(10): error C2065: 'x': undeclared\n",
+                "C:/p/b.cpp(20): error C2065: 'y': undeclared\n",
+            ]
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                job.on_done(job)
+            lines = buf.getvalue().splitlines()
+            self.assertEqual(len(lines), 2, buf.getvalue())
+            self.assertIn('a.cpp(10)', lines[0])
+            self.assertIn('b.cpp(20)', lines[1])
+            self.assertEqual(len(errors), 1)
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
 
 
 if __name__ == '__main__':

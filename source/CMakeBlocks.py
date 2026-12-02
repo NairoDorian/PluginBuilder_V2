@@ -79,11 +79,12 @@ def assemble(plugin_name, plugin_type, plugin_builder_dir, features=(), extra_li
     features = [f for f in features if f]
     features_kw = f"FEATURES {' '.join(features)}" if features else ''
     extra = ''.join(line.rstrip('\n') + '\n' for line in extra_lines)
+    pb_dir = str(plugin_builder_dir or '').replace('\\', '/')
     text = HEADER + BODY
     text = text.replace('__PLUGIN_TYPE_BARE__', plugin_type)
     text = text.replace('__PLUGIN_TYPE__', f"'{plugin_type}'")
     text = text.replace('__PLUGIN_NAME__', plugin_name)
-    text = text.replace('__PLUGIN_BUILDER_DIR__', f'"{plugin_builder_dir}"')
+    text = text.replace('__PLUGIN_BUILDER_DIR__', f'"{pb_dir}"')
     text = text.replace('__FEATURES_KW__', features_kw)
     # CUDA has to be enabled at directory scope (see td_add_plugin in TDPlugin.cmake)
     text = text.replace('__LANGUAGES__', 'CXX CUDA' if 'cuda' in features else 'CXX')

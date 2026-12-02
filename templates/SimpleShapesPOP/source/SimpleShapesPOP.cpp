@@ -119,6 +119,8 @@ SimpleShapesPOP::createBuffer(POP_BufferInfo createInfo)
 	createInfo.location = POP_BufferLocation::CPU;
 	createInfo.mode = POP_BufferMode::ReadWrite;
 	OP_SmartRef<POP_Buffer> buf = myContext->createBuffer(createInfo, nullptr);
+	if (!buf)
+		return buf;
 	void* data = (POP_PointInfo*)buf->getData(nullptr);
 	memset(data, 0, createInfo.size);
 	return buf;

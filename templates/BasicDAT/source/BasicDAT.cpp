@@ -120,8 +120,8 @@ BasicDAT::makeTable(DAT_Output* output, int numRows, int numCols)
 			int j2 = j;
 
 			// If we are asked to make more columns than we have data for
-			if (j2 >= data.size())
-				j2 = j2 % data.size();
+			if (j2 >= static_cast<int>(data.size()))
+				j2 = j2 % static_cast<int>(data.size());
 
 			output->setCellString(i, j, data[j2]);
 		}
@@ -138,7 +138,8 @@ BasicDAT::makeText(DAT_Output* output)
 // Cook. With an input connected, the input DAT (text or table) is copied
 // through. Without one, a table or text is generated from Rows/Cols/Outputtype
 // and, for a table, one row per channel of the Chop parameter is appended
-// (channel name, first sample).
+// (channel name, first sample). Parameter enable states are handled in
+// setParameterEnableStates() (Common API 3), not in execute().
 void
 BasicDAT::execute(DAT_Output* output,
 							const OP_Inputs* inputs,
@@ -151,10 +152,6 @@ BasicDAT::execute(DAT_Output* output,
 
 	if (inputs->getNumInputs() > 0)
 	{
-		inputs->enablePar("Rows", 0);		// not used
-		inputs->enablePar("Cols", 0);		// not used
-		inputs->enablePar("Outputtype", 0);	// not used
-
 		const OP_DATInput	*cinput = inputs->getInputDAT(0);
 		if (!cinput)
 			return;
@@ -192,10 +189,6 @@ BasicDAT::execute(DAT_Output* output,
 	}
 	else // If no input is connected, lets output a custom table/text DAT
 	{
-		inputs->enablePar("Rows", 1);
-		inputs->enablePar("Cols", 1);
-		inputs->enablePar("Outputtype", 1);
-
 		int outputDataType = inputs->getParInt("Outputtype");
 		int	 numRows = inputs->getParInt("Rows");
 		int	 numCols = inputs->getParInt("Cols");
@@ -450,4 +443,16 @@ BasicDAT::pulsePressed(const char* name, void* reserved1)
 	{
 		myOffset = 0.0;
 	}
+}
+
+// May be called at any time, not only during a cook, so it only reads
+// parameters/inputs. Replaces the official sample's deprecated enablePar()
+// calls inside execute().
+void
+BasicDAT::setParameterEnableStates(const OP_Inputs* inputs, OP_ParEnableState* parEnableState, void* reserved1)
+{
+	const bool generating = inputs->getNumInputs() == 0;
+	parEnableState->setEnableState("Rows", generating);
+	parEnableState->setEnableState("Cols", generating);
+	parEnableState->setEnableState("Outputtype", generating);
 }

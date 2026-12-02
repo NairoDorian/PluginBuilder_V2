@@ -822,6 +822,9 @@ class PluginBuilderExt:
             diags = self.core.parse_diagnostics(job.output)
             errors, warnings = self.core.summarize_diagnostics(diags)
             self._publish_diagnostics(diags)
+            if job.cancelled:
+                self._set_status('Build cancelled')
+                return
             if job.ok:
                 self._last_configure_hash = _hash
                 self._set_status(f'Configured ({job.duration_ms:.0f} ms)')
@@ -894,7 +897,7 @@ class PluginBuilderExt:
                 if not self.verbose:
                     rendered = [f"  {d['severity']:<7} {d['file']}({d['line']}): {d['code']} {d['message']}" for d in diags]
                     for line in self.core.dedupe_consecutive(rendered):
-                        print(line, end='')
+                        print(line)
             if self._rebuild_after_current:
                 self._rebuild_after_current = False
                 self.compile_plugin()
@@ -935,6 +938,9 @@ class PluginBuilderExt:
         self._set_status('Testing…')
 
         def on_done(job):
+            if job.cancelled:
+                self._set_status('Tests cancelled')
+                return
             if job.ok:
                 self._set_status(f'Tests passed ({job.duration_ms:.0f} ms)')
             else:
@@ -1109,7 +1115,7 @@ class PluginBuilderExt:
             return
         core = self.core
         src_root = os.path.abspath(self.plugin_dir)
-        dest = os.path.join(os.path.expanduser('~'), 'Documents', 'Derivative', 'Plugins', self.Pluginname)
+        dest = os.path.join(core.windows_documents_dir(self.user_home), 'Derivative', 'Plugins', self.Pluginname)
 
         def work(job, emit):
             os.makedirs(dest, exist_ok=True)
@@ -1131,6 +1137,9 @@ class PluginBuilderExt:
             return 0
 
         def on_done(job):
+            if job.cancelled:
+                self._set_status('Install cancelled')
+                return
             if not job.ok:
                 self._set_error(f"Install failed: {job.error}")
                 self._set_status('Install FAILED')
@@ -1310,6 +1319,7 @@ class PluginBuilderExt:
     def _bind_components(self, src_comps, dst_first, is_pulse):
         """Copy attributes then BIND each mirror component to loader.par.<name> (pulses stay unbound)."""
         dst_comps = list(getattr(dst_first, 'tuplet', None) or [dst_first])
+        pm = _par_mode()
         for src_p, dst_p in zip(src_comps, dst_comps):
             self._copy_par_attributes(src_p, dst_p)
             try:
@@ -1319,10 +1329,11 @@ class PluginBuilderExt:
                     # Parameter expressions on a COMP evaluate in the COMP's parent network, so the
                     # loader (a child of this COMP) must be addressed through `me`.
                     dst_p.bindExpr = f"me.op('{self.loader_op.name}').par.{src_p.name}"
-                    try:
-                        dst_p.mode = ParMode.BIND
-                    except Exception:  # noqa: BLE001
-                        pass
+                    if pm is not None:
+                        try:
+                            dst_p.mode = pm.BIND
+                        except Exception:  # noqa: BLE001
+                            pass
             except Exception:  # noqa: BLE001
                 pass
 
@@ -1377,12 +1388,15 @@ class PluginBuilderExt:
         for (tname, page_name, style, comps, label, menu) in entries:
             page = self._get_custom_page(self.ownerComp, expected[tname])
             existing = getattr(self.ownerComp.par, tname, None) or getattr(self.ownerComp.par, comps[0].name, None)
-            if existing is not None and getattr(existing, 'style', '') != style:
-                try:
-                    existing.destroy()
-                except Exception:  # noqa: BLE001
-                    pass
-                existing = None
+            if existing is not None:
+                existing_tuplet = list(getattr(existing, 'tuplet', None) or [existing])
+                if getattr(existing, 'style', '') != style or len(existing_tuplet) != len(comps):
+                    for old_c in existing_tuplet:
+                        try:
+                            old_c.destroy()
+                        except Exception:  # noqa: BLE001
+                            pass
+                    existing = None
             if existing is None:
                 existing = self._create_mirror_par(page, tname, style, len(comps), label)
                 if existing is None:
@@ -1449,6 +1463,7 @@ class PluginBuilderExt:
         Returns how many attributes changed (0 in the steady state: nothing is written then).
         """
         self._enable_sync_pending = False
+        self.loader_op = self.ownerComp.op('plugin_loader')
         loader = self.loader_op
         if loader is None or not getattr(loader, 'valid', True):
             return 0
@@ -1503,6 +1518,7 @@ class PluginBuilderExt:
             if loader_par is not None and getattr(loader_par, 'isPulse', False):
                 try:
                     loader_par.pulse()
+                    self._schedule_enable_sync()
                 except Exception:  # noqa: BLE001
                     pass
 
@@ -1888,27 +1904,35 @@ class PluginBuilderExt:
         does not drop frames even with hundreds of MB of runtime DLLs next to the plugin.
         force=True (the Reloadplugin pulse) reloads even when the DLL hash is unchanged.
         """
+        self.loader_op = self.ownerComp.op('plugin_loader')
         if self.loader_op is None or self.Pluginname == '':
             return
-        build_path = self.build_path
-        plugin_path = f"{self.plugin_dir}/{self.Pluginname}.dll"
-        if not os.path.exists(build_path):
-            self._log('Build→Copy', f"ERROR: Build output {build_path} does not exist.")
+        proj_obj = globals().get('project')
+        proj_folder = getattr(proj_obj, 'folder', '') if proj_obj is not None else ''
+        rel_build_path = self.build_path
+        rel_plugin_dir = self.plugin_dir
+        rel_plugin_path = f"{rel_plugin_dir}/{self.Pluginname}.dll"
+        abs_build_path = os.path.join(proj_folder, rel_build_path) if proj_folder else os.path.abspath(rel_build_path)
+        abs_plugin_dir = os.path.join(proj_folder, rel_plugin_dir) if proj_folder else os.path.abspath(rel_plugin_dir)
+        abs_plugin_path = os.path.join(abs_plugin_dir, f"{self.Pluginname}.dll")
+        if not os.path.exists(abs_build_path):
+            self._log('Build→Copy', f"ERROR: Build output {abs_build_path} does not exist.")
             return
 
         # linker still writing? (mtime moved since scheduling or file not openable)
         try:
-            mtime = os.path.getmtime(build_path)
+            mtime = os.path.getmtime(abs_build_path)
         except OSError:
             mtime = None
-        if self.file_locked(build_path) or (self._build_mtime is not None and mtime is not None and mtime > self._build_mtime):
+        if self.file_locked(abs_build_path) or (self._build_mtime is not None and mtime is not None and mtime > self._build_mtime):
             self._build_mtime = mtime
             if self.open_attempts < 40:
                 self.open_attempts += 1
                 self._debug('Build→Copy', f"build output still changing/locked (attempt {self.open_attempts}/40), retrying...")
-                run("args[0].ext.PluginBuilderExt._do_copy_plugin()", self.ownerComp, group='copy_dll', delayFrames=5)
+                run("args[0].ext.PluginBuilderExt._do_copy_plugin(force=args[1])", self.ownerComp, bool(force),
+                    group='copy_dll', delayFrames=5)
                 return
-            self._set_error(f"{build_path} stayed locked; giving up on this reload (use 'Force Reload Plugin').")
+            self._set_error(f"{abs_build_path} stayed locked; giving up on this reload (use 'Force Reload Plugin').")
             self.open_attempts = 0
             return
         self.open_attempts = 0
@@ -1916,27 +1940,27 @@ class PluginBuilderExt:
             return
 
         core = self.core
-        plugin_dir = self.plugin_dir
-        runtime = self._runtime_dlls_in_bin()
+        abs_runtime = [os.path.join(proj_folder, p) if (proj_folder and not os.path.isabs(p)) else os.path.abspath(p)
+                       for p in self._runtime_dlls_in_bin()]
         loaded_hash = self._loaded_dll_hash
 
         def stage(job, emit):
-            # Runner thread: files only, no TouchDesigner API.
+            # Runner thread: files only (absolute paths so CWD changes in TD never break staging).
             t0 = time.perf_counter()
-            new_hash = core.file_sha256(build_path)
-            if not force and new_hash == loaded_hash and os.path.exists(plugin_path):
+            new_hash = core.file_sha256(abs_build_path)
+            if not force and new_hash == loaded_hash and os.path.exists(abs_plugin_path):
                 job.result = {'skipped': True, 'hash': new_hash}
                 return 0
-            os.makedirs(plugin_dir, exist_ok=True)
-            core.cleanup_old_files(plugin_dir)
-            changed, note = core.safe_replace_file(build_path, plugin_path)
+            os.makedirs(abs_plugin_dir, exist_ok=True)
+            core.cleanup_old_files(abs_plugin_dir)
+            changed, note = core.safe_replace_file(abs_build_path, abs_plugin_path)
             notes = []
-            for dll in runtime:
-                dst = os.path.join(plugin_dir, os.path.basename(dll))
+            for dll in abs_runtime:
+                dst = os.path.join(abs_plugin_dir, os.path.basename(dll))
                 _c, n = core.safe_replace_file(dll, dst)
                 notes.append(f"{os.path.basename(dll)}: {n}")
             job.result = {'skipped': False, 'hash': new_hash, 'note': note, 'runtime': notes,
-                          'size': os.path.getsize(plugin_path), 'ms': (time.perf_counter() - t0) * 1000.0}
+                          'size': os.path.getsize(abs_plugin_path), 'ms': (time.perf_counter() - t0) * 1000.0}
             return 0
 
         def on_done(job):
@@ -1948,7 +1972,8 @@ class PluginBuilderExt:
                 if isinstance(err, PermissionError) and self.open_attempts < 20:
                     self.open_attempts += 1
                     self._debug('Build→Copy', f"destination locked ({err}); retrying (attempt {self.open_attempts}/20)")
-                    run("args[0].ext.PluginBuilderExt._do_copy_plugin()", self.ownerComp, group='copy_dll', delayFrames=5)
+                    run("args[0].ext.PluginBuilderExt._do_copy_plugin(force=args[1])", self.ownerComp, bool(force),
+                        group='copy_dll', delayFrames=5)
                     return
                 self.open_attempts = 0
                 self._set_error(f"Copy failed: {err}")
@@ -1960,19 +1985,19 @@ class PluginBuilderExt:
                 return
             for n in r.get('runtime', []):
                 self._debug('Build→Copy', f"  runtime {n}")
-            self._log('Build→Copy', f"{os.path.basename(plugin_path)}: {r.get('note')} ({r.get('size')} bytes, "
+            self._log('Build→Copy', f"{os.path.basename(rel_plugin_path)}: {r.get('note')} ({r.get('size')} bytes, "
                                     f"staged off-thread in {r.get('ms', 0.0):.1f} ms)")
-            if not self._reload_loader_fresh(plugin_path):
+            if not self._reload_loader_fresh(rel_plugin_path):
                 # 2.2.1: a rolled-back reload must not record this hash as loaded, or the next copy of the
                 # very same DLL would be skipped as "unchanged" although it never loaded.
                 self._loaded_dll_hash = None
                 return
             self._loaded_dll_hash = r.get('hash')
             try:
-                self.ownerComp.par.Loadeddll = f"{os.path.basename(plugin_path)} @ {time.strftime('%H:%M:%S')}"
+                self.ownerComp.par.Loadeddll = f"{os.path.basename(rel_plugin_path)} @ {time.strftime('%H:%M:%S')}"
             except Exception:  # noqa: BLE001
                 pass
-            self._log('Build→Copy', f"Plugin reloaded from {plugin_path}")
+            self._log('Build→Copy', f"Plugin reloaded from {rel_plugin_path}")
             run("args[0].ext.PluginBuilderExt.sync_custom_parameters(verbose=True)", self.ownerComp, delayFrames=15)
 
         self.runner.submit(core.BuildJob('call', [], self.abs_working_dir, label=f'stage {self.Pluginname}',

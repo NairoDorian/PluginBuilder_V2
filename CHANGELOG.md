@@ -10,6 +10,115 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ---
 
+## [2.3.0] - 2026-12-02
+
+Full upstream & reference-project sync and audit (`../UPSTREAM_AND_AUDIT_2026-12-02.md`), incorporating findings from
+Derivative's November 2026 official CMake migration (`TouchDesigner/CustomOperatorSamples` `cmake-migration` and
+`CUDA13` branches: `TouchDesignerCustomOP.cmake` / `TouchDesignerCUDAToolkit.cmake`) and `DarienBrito/EssentiaTD`
+(`v2.1.0` + `fix/config-failure-diagnostics`).
+
+### Fixed
+- **CMake backslash escape error on newly created projects (`source/CMakeBlocks.py`).** `PluginBuilderExt.create_plugin`
+  passes `os.path.normpath`'d Windows paths with backslashes (`C:\Users\...`), which were written verbatim into
+  `set(PLUGIN_BUILDER_DIR "...")` in generated `CMakeLists.txt` — causing CMake escape-sequence syntax errors (`\U`,
+  `\P`, `\T`) on standalone configures. `CMakeBlocks.assemble()` now normalizes backslashes to forward slashes.
+- **`RelWithDebInfo` and `Debug + ASAN` MSVC compile/link errors (`cmake/TDPlugin.cmake`).**
+  `CMAKE_MSVC_DEBUG_INFORMATION_FORMAT` emitted `/ZI` (`EditAndContinue`) for `RelWithDebInfo` (fatal MSVC `D8016`
+  conflict with `/O2` from `td_plugin_optimize`) and for `Debug` with `TD_PLUGIN_ASAN=ON` (incompatible with
+  `/fsanitize=address` and `/INCREMENTAL`). `RelWithDebInfo`, `Release`, `TD_PLUGIN_ASAN=ON`, and CUDA targets now use
+  `ProgramDatabase` (`/Zi`), and `TD_PLUGIN_ASAN=ON` links with `/INCREMENTAL:NO`.
+- **Debug CRT / `Py_DEBUG` ABI mismatch for Python and OpenCV plugins (`cmake/TDPlugin.cmake`).** Learned from
+  Derivative's `TouchDesignerCustomOP.cmake`: TouchDesigner ships Release builds of Python and OpenCV; building a
+  plugin in `Debug` with `/MDd` defined `_DEBUG` -> `Py_DEBUG` (different `PyObject` layout and `python3XX_d.lib` link
+  failure at load time). `td_plugin_use_python` and `td_plugin_use_opencv` now set
+  `MSVC_RUNTIME_LIBRARY "MultiThreadedDLL"` on MSVC, and `td_plugin_use_python` defines `Py_NO_LINK_LIB`.
+- **Console targets still inherited `TD_PLUGIN_FFTW3_DYNAMIC=1` (`cmake/TDPlugin.cmake`).** `_td_add_console()` called
+  `list(REMOVE_ITEM _defs TD_PLUGIN_FFTW3_DYNAMIC)` while `td_plugin_use_fftw3(... DYNAMIC)` defines
+  `TD_PLUGIN_FFTW3_DYNAMIC=1`. Now stripped with a regex filter (`^TD_PLUGIN_FFTW3_DYNAMIC(=.*)?$`).
+- **Standalone deploy failed on a second hot-swap while `.old` was mapped (`cmake/TDDeploy.cmake`, `cmake/TDPlugin.cmake`).**
+  `TDDeploy.cmake` only tried a single `.old` slot and failed `file(RENAME)` once TouchDesigner held `.old` open. It now
+  cleans unlocked `.old*` leftovers and probes `.old`, `.old1` .. `.old50` (matching `PluginBuilderCore._free_old_slot`).
+  `td_add_plugin` clears stale `<name>_runtime_dlls.txt` manifests on reconfigure, and standalone runtime-DLL staging
+  deploys via `TDDeploy.cmake`.
+- **Cancelling a running build reported `BUILD FAILED` + COMP error (`source/PluginBuilderCore.py`, `source/PluginBuilderExt.py`).**
+  `BuildRunner.kill_current()` terminated the process tree without setting `job.cancelled = True`, so `on_done` treated
+  the non-zero exit as a build failure. `kill_current()` now marks the running job cancelled under `_lock`, `_run_job()`
+  guards pre-spawn races, `_worker()` drains already-queued jobs if `_env_factory()` fails (preventing a permanent
+  `busy=True` hang), and `build_plugin` / `run_tests` / `install_plugin` `on_done` callbacks handle `job.cancelled`.
+- **Compiler errors printed on one concatenated line (`source/PluginBuilderExt.py`).** `compile_plugin()` called
+  `print(line, end='')` on strings with no trailing newline.
+- **`install_plugin()` hardcoded `~/Documents` (`source/PluginBuilderCore.py`, `source/PluginBuilderExt.py`).** Added
+  `windows_documents_dir()` using a private `ctypes.WinDLL('shell32')` `SHGetFolderPathW(CSIDL_PERSONAL)` query so
+  OneDrive-redirected Documents folders resolve accurately with zero subprocess overhead.
+- **`_do_copy_plugin()` lost `force=True` on retry and passed relative paths to the worker thread (`source/PluginBuilderExt.py`).**
+  Retry runs now forward `force`, all staging paths are resolved to absolute paths on the main thread before handing off
+  to the worker (protecting against TD process-CWD drift), and `loader_op` is re-resolved in `_do_copy_plugin()` and
+  `_sync_enable_states()`.
+- **Parameter mirroring edge cases (`source/PluginBuilderExt.py`).** `_bind_components()` now resolves `ParMode` via
+  `_par_mode()` instead of bare global `ParMode`; `sync_custom_parameters()` recreates mirrored parameters when tuplet
+  size changes (e.g. `Float` x1 -> `Float` x2); `OnParPulse()` schedules an enable-state sync after forwarding a plugin
+  pulse.
+- **`find_visual_studio()` ran `vswhere.exe` twice and omitted `-requires` on the second call (`source/PluginBuilderCore.py`).**
+  Now runs a single `-format json` call with `-requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64`, cutting
+  latency in half and guaranteeing `installationPath` and `displayName` come from the same VS instance.
+- **Diagnostic parser gaps (`source/PluginBuilderCore.py`).** `parse_diagnostics()` now parses MSVC command-line
+  diagnostics (`cl : Command line error/warning Dxxxx`), `nvcc fatal : ...` and `#code` lines, and flushes CMake
+  error blocks *after* capturing their indented message so distinct CMake errors on the same line are not deduplicated
+  away.
+- **`capture_vc_env()` Windows env key case collisions (`source/PluginBuilderCore.py`).** Case-insensitive deduplication
+  when merging `extra_env` / `job.env_extra`.
+- **NaN-safe float clamping in `ParamGen` (`source/ParamGen.py`).** Clamped float reads now check `std::isfinite(raw)`
+  before `std::clamp` (falling back to the default on `NaN`/`inf` instead of passing `NaN` through). Added `validate()`
+  checks for `clamp[0] > clamp[1]`, `min > max`, and duplicate menu item names.
+- **`CMakePresets.json` x64 architecture inheritance (`source/CMakePresets.json`).** Moved
+  `"architecture": {"value": "x64", "strategy": "external"}` into `windows-base` so `release` and `relwithdebuginfo`
+  presets inherit x64 alongside `debug`.
+- **Template fixes (`templates/`).**
+  - `BasicDAT`: migrated from deprecated `inputs->enablePar()` inside `execute()` to Common API 3
+    `setParameterEnableStates()` (matching `BasicCHOP` and `CHOPWithPythonClass`); fixed signed/unsigned comparison.
+  - `RealtimeCHOP`: added `sanitizedCookRate()` (EssentiaTD F3), audio-time `dtMs` for audio-rate inputs (EssentiaTD /
+    Plugin_FFT v2.13), guarded `Job::fill()` against `memcpy(nullptr, ..., 0)` UB when `n == 0`, and suppressed
+    intentional MSVC `C4324` alignment-padding warnings on `rt::TripleBuffer`.
+  - `SimpleShapesPOP`: added missing null check after `myContext->createBuffer()` in `createBuffer()`.
+
+### Added
+- **CUDA 13 & TouchDesigner 2026 forward compatibility (`cmake/TDPlugin.cmake`).**
+  - `td_plugin_use_cuda`: CUDA 13 `CUDA_RUNTIME_LIBRARY None` (hybrid driver runtime, avoiding deprecated
+    `-cudart=shared` warnings), `CUDA_STANDARD 17`, PTX forward-compat (`90-virtual` / `120-virtual`),
+    `TD_CUDA_ALLOW_UNSUPPORTED_COMPILER` option, and an explicit error when pairing CUDA 12 with Visual Studio 2026
+    (`MSVC_VERSION >= 1950`).
+  - `td_plugin_use_python`: supports both TD 2026 (`<TD>/bin/include` + `<TD>/bin/libs`, including free-threaded
+    `python3XXt` / `Py_GIL_DISABLED=1`) and TD 2025 / vendored `3rdParty/Python`.
+  - `td_plugin_use_opencv`: supports `include/opencv5` (TD 2026) and `include/opencv4` / `include` (TD 2025), reading
+    `CV_VERSION_{MAJOR,MINOR,REVISION}` from `opencv2/core/version.hpp` to version-match `COMPONENTS`.
+- **Strict `/W4` SDK header isolation & opt-in Unicode (`cmake/TDPlugin.cmake`).** SDK and 3rdParty include directories
+  are marked `SYSTEM PRIVATE` and `TD_PLUGIN_WARNINGS=ON` passes `/external:anglebrackets /external:W0` on MSVC so `/W4`
+  reports plugin warnings without 40+ Derivative header `C4100` warnings. Added `TD_PLUGIN_UNICODE` option (default
+  `OFF` for backward compatibility with existing ANSI-tool consumers like `Plugin_FFT`).
+- **IDE ergonomics (`cmake/TDPlugin.cmake`, `source/launch.vs.json`).** `source_group` organization (`Headers`,
+  `Sources`, `CUDA`), `VS_DEBUGGER_COMMAND` + `VS_DEBUGGER_ENVIRONMENT "TOUCH_TEXT_CONSOLE=1"` when TD is detected, and
+  `"env": {"TOUCH_TEXT_CONSOLE": "1"}` in `source/launch.vs.json`.
+- **`ParamGen` `header` type & `help` tooltips (`source/ParamGen.py`).** Supports visual section headers (`appendHeader`)
+  and per-parameter `help` strings.
+- **Expanded `dev/ci.py` & GitHub Actions CI (`.github/workflows/ci.yml`).** Added `--cuda`, `--config` (repeatable:
+  `Release`, `Debug`, `RelWithDebInfo`), `--template`, `--warnings`, and `--asan` to `dev/ci.py`, plus a `windows-latest`
+  CI workflow.
+
+### Removed
+- Removed tracked 2024 TouchDesigner auto-backups `dev/dev.160.toe` and `dev/dev.161.toe`.
+
+### Verified (2026-12-02, VS 2026 / MSVC 19.52.37029, CMake 4.4.4, Ninja 1.13.2, CUDA 13.5.37, TD 2025.33230)
+- **63 unit tests OK** (`python -W error::ResourceWarning -m unittest discover -s tests -v`, +10 new tests).
+- **`dev/ci.py --all --cuda`**: all **9/9 templates** (7 non-CUDA + `CudaTOP` + `CudaPOP`) build with **0 warnings**;
+  `RealtimeCHOP` `ctest` 100% passed.
+- **Multi-config & hardening**: `CHOPWithPythonClass [Debug]` (0 warnings), `RealtimeCHOP [RelWithDebInfo]` (0 warnings,
+  ctest OK), `RealtimeCHOP [Debug + ASAN]` (0 warnings, ctest OK), `RealtimeCHOP [Release + /W4]` (0 warnings, ctest OK).
+- **`TDDeploy.cmake`**: multi-slot locked `.old` -> `.old1` fallback and SHA-256 unchanged short-circuit verified.
+- **Cross-repo `Plugin_FFT` (`v2.14.0`)**: `dev/ci.py --project ../Plugin_FFT/PluginProjects/FFT` builds `FFT.dll` +
+  `fft_tests` + `fft_bench` + probes with **0 warnings**, `fft_tests` **100% passed**, `Plugin_FFT` git tree untouched.
+
+---
+
 ## [2.2.2] - 2026-11-19
 
 ### Changed

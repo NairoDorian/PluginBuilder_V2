@@ -108,6 +108,8 @@ set(TD_SAMPLES_DIR "${TD_SAMPLES_DIR}" CACHE PATH "TouchDesigner Samples/CPlusPl
 option(TD_PLUGIN_WARNINGS "Enable strict warnings (/W4 /permissive-) for plugin targets" OFF)
 set(TD_PLUGIN_CXX_STANDARD 17 CACHE STRING "C++ standard for plugin targets (17 or 20)")
 option(TD_PLUGIN_ASAN "Enable AddressSanitizer for Debug builds of plugin targets" OFF)
+option(TD_PLUGIN_UNICODE "Define UNICODE/_UNICODE for Win32 APIs (avoids CMake 4.2+ CMP0204 _MBCS default)" OFF)
+option(TD_CUDA_ALLOW_UNSUPPORTED_COMPILER "Pass -allow-unsupported-compiler to nvcc" OFF)
 
 # ---------------------------------------------------------------------------------------------
 # Global project defaults (safe to apply once per configure)
@@ -130,15 +132,21 @@ set(CMAKE_CXX_EXTENSIONS ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 # Debug information:
-#   Debug / RelWithDebInfo -> Edit-and-Continue PDB (Visual Studio hot reload)
+#   Debug (non-ASAN)       -> Edit-and-Continue PDB (/ZI) for Visual Studio hot reload
+#   Debug (ASAN)           -> plain PDB (/Zi); /ZI is incompatible with /fsanitize=address
+#   RelWithDebInfo         -> plain PDB (/Zi); /ZI is incompatible with /O2 (MSVC D8016)
 #   Release                -> plain PDB (/Zi) + /DEBUG at link, with /OPT:REF /OPT:ICF kept, so the binary
 #                             that ships is byte-for-byte the optimised one AND a profiler (VTune, WPA,
 #                             Superluminal) can symbolise it. The PDB stays in build/bin; only DLLs deploy.
-# CUDA-free projects only (nvcc does not understand the /ZI abstraction). Language-guarded with CXX.
+# CUDA targets override MSVC_DEBUG_INFORMATION_FORMAT to ProgramDatabase in td_plugin_use_cuda().
 if(POLICY CMP0141)
     cmake_policy(SET CMP0141 NEW)
-    set(CMAKE_MSVC_DEBUG_INFORMATION_FORMAT
-        "$<$<CONFIG:Debug,RelWithDebInfo>:$<IF:$<CXX_COMPILER_ID:MSVC>,EditAndContinue,ProgramDatabase>>$<$<CONFIG:Release>:ProgramDatabase>")
+    if(TD_PLUGIN_ASAN)
+        set(CMAKE_MSVC_DEBUG_INFORMATION_FORMAT "ProgramDatabase")
+    else()
+        set(CMAKE_MSVC_DEBUG_INFORMATION_FORMAT
+            "$<$<CONFIG:Debug>:$<IF:$<CXX_COMPILER_ID:MSVC>,EditAndContinue,ProgramDatabase>>$<$<CONFIG:Release,RelWithDebInfo>:ProgramDatabase>")
+    endif()
 endif()
 
 # Output layout expected by PluginBuilder:  build/bin/<Config>/<name>.dll
@@ -216,6 +224,10 @@ function(td_add_plugin name)
         endif()
     endif()
 
+    # Clear any stale runtime-DLL manifest from an earlier configure so removing a
+    # td_plugin_add_runtime_dll() call never leaves phantom entries behind.
+    file(REMOVE "${CMAKE_BINARY_DIR}/${name}_runtime_dlls.txt")
+
     file(GLOB_RECURSE _sources CONFIGURE_DEPENDS
         "${TDP_SOURCES_DIR}/*.cpp" "${TDP_SOURCES_DIR}/*.c" "${TDP_SOURCES_DIR}/*.cc"
         "${TDP_SOURCES_DIR}/*.h"   "${TDP_SOURCES_DIR}/*.hpp"
@@ -224,19 +236,39 @@ function(td_add_plugin name)
         message(FATAL_ERROR "td_add_plugin(${name}): no sources found under ${TDP_SOURCES_DIR}")
     endif()
     list(SORT _sources)
+    set(_sg_headers "")
+    set(_sg_sources "")
+    set(_sg_cuda "")
     foreach(_s IN LISTS _sources)
         file(RELATIVE_PATH _rel "${CMAKE_CURRENT_SOURCE_DIR}" "${_s}")
         message(STATUS "${name} source: ${_rel}")
+        if(_s MATCHES "\\.(cu|cuh)$")
+            list(APPEND _sg_cuda "${_s}")
+        elseif(_s MATCHES "\\.(h|hpp)$")
+            list(APPEND _sg_headers "${_s}")
+        else()
+            list(APPEND _sg_sources "${_s}")
+        endif()
     endforeach()
 
     add_library(${name} SHARED ${_sources})
+    if(_sg_headers)
+        source_group("Headers" FILES ${_sg_headers})
+    endif()
+    if(_sg_sources)
+        source_group("Sources" FILES ${_sg_sources})
+    endif()
+    if(_sg_cuda)
+        source_group("CUDA" FILES ${_sg_cuda})
+    endif()
     set_target_properties(${name} PROPERTIES
         PREFIX ""
         OUTPUT_NAME "${name}"
         TD_PLUGIN_FAMILY "${TDP_FAMILY}"
         TD_PLUGIN_SOURCES_DIR "${TDP_SOURCES_DIR}")
 
-    target_include_directories(${name} PRIVATE "${TDP_SOURCES_DIR}" "${TD_SDK_INCLUDE_DIR}")
+    target_include_directories(${name} PRIVATE "${TDP_SOURCES_DIR}")
+    target_include_directories(${name} SYSTEM PRIVATE "${TD_SDK_INCLUDE_DIR}")
     target_compile_definitions(${name} PRIVATE
         TD_PLUGIN_NAME="${name}"
         TD_PLUGIN_FAMILY_${TDP_FAMILY}=1)
@@ -247,6 +279,9 @@ function(td_add_plugin name)
             WIN32 _WINDOWS _USRDLL
             _USE_MATH_DEFINES        # M_PI & friends from <cmath>
             WIN32_LEAN_AND_MEAN)
+        if(TD_PLUGIN_UNICODE)
+            target_compile_definitions(${name} PRIVATE UNICODE _UNICODE)
+        endif()
     endif()
 
     if(MSVC)
@@ -255,19 +290,34 @@ function(td_add_plugin name)
         # (/MP is deliberately absent: Ninja already builds translation units in parallel)
         target_compile_options(${name} PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/utf-8 /Zc:__cplusplus>)
         if(TD_PLUGIN_WARNINGS)
-            target_compile_options(${name} PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/W4 /permissive->)
+            # /external:W0 silences warnings in SYSTEM include dirs (TD SDK & 3rdParty headers) so /W4 stays actionable.
+            target_compile_options(${name} PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/W4 /permissive- /external:anglebrackets /external:W0>)
         else()
             target_compile_options(${name} PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/W3>)
         endif()
         # Debug info format comes from CMAKE_MSVC_DEBUG_INFORMATION_FORMAT above; the linker must be told
         # to emit the PDB for Release too. /OPT:REF /OPT:ICF are restated because /DEBUG would otherwise
-        # switch them off.
-        target_link_options(${name} PRIVATE
-            $<$<CONFIG:Debug>:/INCREMENTAL>
-            $<$<CONFIG:Release,RelWithDebInfo>:/INCREMENTAL:NO>
-            $<$<CONFIG:Release>:/DEBUG /OPT:REF /OPT:ICF>)
+        # switch them off. AddressSanitizer is incompatible with /INCREMENTAL.
         if(TD_PLUGIN_ASAN)
             target_compile_options(${name} PRIVATE $<$<AND:$<CONFIG:Debug>,$<COMPILE_LANGUAGE:CXX>>:/fsanitize=address>)
+            target_link_options(${name} PRIVATE
+                $<$<CONFIG:Debug,Release,RelWithDebInfo>:/INCREMENTAL:NO>
+                $<$<CONFIG:Release>:/DEBUG /OPT:REF /OPT:ICF>)
+        else()
+            target_link_options(${name} PRIVATE
+                $<$<CONFIG:Debug>:/INCREMENTAL>
+                $<$<CONFIG:Release,RelWithDebInfo>:/INCREMENTAL:NO>
+                $<$<CONFIG:Release>:/DEBUG /OPT:REF /OPT:ICF>)
+        endif()
+    endif()
+
+    # Visual Studio debugger convenience: launch TouchDesigner with the text console enabled.
+    if(WIN32 AND TD_SAMPLES_DIR)
+        get_filename_component(_td_install_root "${TD_SAMPLES_DIR}/../.." ABSOLUTE)
+        if(EXISTS "${_td_install_root}/bin/TouchDesigner.exe")
+            set_target_properties(${name} PROPERTIES
+                VS_DEBUGGER_COMMAND "${_td_install_root}/bin/TouchDesigner.exe"
+                VS_DEBUGGER_ENVIRONMENT "TOUCH_TEXT_CONSOLE=1")
         endif()
     endif()
 
@@ -378,7 +428,9 @@ function(td_plugin_add_runtime_dll name)
         if(NOT DEFINED ENV{PLUGINBUILDER_BUILD})
             get_target_property(_deploy ${name} TD_PLUGIN_DEPLOY_DIR)
             add_custom_command(TARGET ${name} POST_BUILD
-                COMMAND ${CMAKE_COMMAND} -E copy_if_different "${_dll}" "${_deploy}"
+                COMMAND ${CMAKE_COMMAND} -E make_directory "${_deploy}"
+                COMMAND ${CMAKE_COMMAND} -DSRC=${_dll} -DDST_DIR=${_deploy}
+                        -P "${PLUGIN_BUILDER_DIR}/cmake/TDDeploy.cmake"
                 VERBATIM)
         endif()
     endforeach()
@@ -589,7 +641,7 @@ function(td_plugin_use_fftw3 name)
     endif()
     message(STATUS "  dll:      ${FFTW3_DLL}")
     message(STATUS "  header:   ${FFTW3_INCLUDE_DIR}/${FFTW3_INCLUDE_HINT}")
-    target_include_directories(${name} PRIVATE "${FFTW3_INCLUDE_DIR}")
+    target_include_directories(${name} SYSTEM PRIVATE "${FFTW3_INCLUDE_DIR}")
     target_compile_definitions(${name} PRIVATE TD_PLUGIN_HAS_FFTW3=1)
     if(TDF_DYNAMIC)
         # No target_link_libraries here on purpose: the plugin picks its FFT library at run time.
@@ -617,55 +669,153 @@ function(td_plugin_use_fftw3 name)
 endfunction()
 
 # ---------------------------------------------------------------------------------------------
-# td_plugin_use_cuda — TouchDesigner 2025 samples ship against CUDA 12.x
-# Arch list covers Turing..Blackwell; override with -DCMAKE_CUDA_ARCHITECTURES=native for a
-# local GPU-only build. Requires CUDA enabled at directory scope (project(... LANGUAGES CXX CUDA)) and FEATURES cuda.
+# td_plugin_use_cuda — CUDA Toolkit 12.x (TD 2025) and 13.x (TD 2026)
+# Arch list covers Turing..Blackwell with forward-compatible PTX; override with
+# -DCMAKE_CUDA_ARCHITECTURES=native for a local GPU-only build. Requires CUDA enabled at
+# directory scope (project(... LANGUAGES CXX CUDA)) and FEATURES cuda.
 # ---------------------------------------------------------------------------------------------
 function(td_plugin_use_cuda name)
     find_package(CUDAToolkit REQUIRED)
+    if(CUDAToolkit_VERSION VERSION_LESS 13.0 AND MSVC AND MSVC_VERSION GREATER_EQUAL 1950)
+        message(FATAL_ERROR
+            "td_plugin_use_cuda(${name}): CUDA ${CUDAToolkit_VERSION} does not support Visual Studio 2026 "
+            "(MSVC_VERSION ${MSVC_VERSION}). Use Visual Studio 2022 with CUDA 12.x, or install CUDA 13.x for TD 2026.")
+    endif()
     if(NOT CMAKE_CUDA_ARCHITECTURES)
-        # Turing .. Hopper; Blackwell (120) only when the toolkit knows it (CUDA >= 12.8), otherwise
-        # nvcc rejects the whole configure. Use "native" for a dev-only build of the current GPU.
+        # Turing .. Hopper (+ Blackwell on CUDA >= 12.8) with forward-compatible PTX.
+        # Use -DCMAKE_CUDA_ARCHITECTURES=native for a faster dev-only build of the current GPU.
         set(_archs 75 80 86 89 90)
         if(CUDAToolkit_VERSION VERSION_GREATER_EQUAL 12.8)
-            list(APPEND _archs 120)
+            list(APPEND _archs 120 120-virtual)
+        else()
+            list(APPEND _archs 90-virtual)
         endif()
         set(CMAKE_CUDA_ARCHITECTURES ${_archs} PARENT_SCOPE)
         set_property(TARGET ${name} PROPERTY CUDA_ARCHITECTURES ${_archs})
     endif()
+    # CUDA 13 uses the hybrid driver runtime (nvcudart_hybrid64.dll) and deprecates -cudart=shared;
+    # telling CMake CUDA_RUNTIME_LIBRARY=None suppresses the warning while CUDA::cudart below links it.
+    if(CUDAToolkit_VERSION VERSION_GREATER_EQUAL 13.0)
+        set(_cuda_rt None)
+    else()
+        set(_cuda_rt Shared)
+    endif()
     message(STATUS "CUDA Toolkit ${CUDAToolkit_VERSION}: ${CUDAToolkit_INCLUDE_DIRS}")
-    target_include_directories(${name} PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
+    target_include_directories(${name} SYSTEM PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
     target_link_libraries(${name} PRIVATE CUDA::cudart)
-    set_target_properties(${name} PROPERTIES CUDA_SEPARABLE_COMPILATION OFF)
+    set_target_properties(${name} PROPERTIES
+        CUDA_STANDARD 17
+        CUDA_STANDARD_REQUIRED ON
+        CUDA_RUNTIME_LIBRARY ${_cuda_rt}
+        CUDA_SEPARABLE_COMPILATION OFF
+        MSVC_DEBUG_INFORMATION_FORMAT "ProgramDatabase")
+    if(TD_CUDA_ALLOW_UNSUPPORTED_COMPILER)
+        target_compile_options(${name} PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-allow-unsupported-compiler>)
+        target_compile_definitions(${name} PRIVATE _ALLOW_COMPILER_AND_STL_VERSION_MISMATCH)
+    endif()
 endfunction()
 
 # ---------------------------------------------------------------------------------------------
-# td_plugin_use_python — embedded CPython headers/import lib (vendored or from TD samples)
-# Used by the CHOPWithPythonClass template (FEATURES python). Picks the newest python3*.lib
-# under 3rdParty/Python/lib/x64 (skips the bare python3.lib stub).
+# td_plugin_use_python — embedded CPython headers/import lib (TD 2026 bin/ or TD 2025 3rdParty/)
+# Used by the CHOPWithPythonClass template (FEATURES python). Forces the Release CRT on MSVC
+# (MultiThreadedDLL) and Py_NO_LINK_LIB so Debug builds stay ABI-compatible with TouchDesigner's
+# release Python interpreter (no Py_DEBUG layout mismatch or python3XX_d.lib link).
 # ---------------------------------------------------------------------------------------------
 function(td_plugin_use_python name)
-    _td_find_3rdparty(_py Python)
-    if(NOT _py)
-        message(FATAL_ERROR "td_plugin_use_python(${name}): 3rdParty/Python not found")
+    set(_py_inc_dirs "")
+    set(_py_lib_dir "")
+    set(_td_install_dir "")
+    if(TD_SAMPLES_DIR)
+        get_filename_component(_td_install_dir "${TD_SAMPLES_DIR}/../.." ABSOLUTE)
     endif()
-    target_include_directories(${name} PRIVATE "${_py}/Include" "${_py}/Include/PC")
-    # python3XY.lib only (not the python3.lib stable-ABI stub, not *_d debug libs); highest minor wins.
-    file(GLOB _pylibs "${_py}/lib/x64/python3*.lib")
-    list(FILTER _pylibs INCLUDE REGEX "python3[0-9]+\\.lib$")
-    list(SORT _pylibs COMPARE NATURAL ORDER DESCENDING)
-    if(_pylibs)
-        list(GET _pylibs 0 _pylib)
-        target_link_libraries(${name} PRIVATE "${_pylib}")
-        message(STATUS "Python import library: ${_pylib}")
+
+    # 1. TD 2026 layout: <TD>/bin/include + <TD>/bin/libs
+    if(_td_install_dir AND EXISTS "${_td_install_dir}/bin/include/Python.h" AND EXISTS "${_td_install_dir}/bin/libs")
+        set(_py_inc_dirs "${_td_install_dir}/bin/include")
+        set(_py_lib_dir "${_td_install_dir}/bin/libs")
     else()
-        target_link_directories(${name} PRIVATE "${_py}/lib/x64")
+        # 2. TD 2025 / vendored layout: 3rdParty/Python/{Include, Include/PC, lib/x64}
+        _td_find_3rdparty(_py Python)
+        if(NOT _py)
+            message(FATAL_ERROR "td_plugin_use_python(${name}): Python headers/libs not found (checked TD bin/ and 3rdParty/Python)")
+        endif()
+        set(_py_inc_dirs "${_py}/Include")
+        if(EXISTS "${_py}/Include/PC/pyconfig.h")
+            list(APPEND _py_inc_dirs "${_py}/Include/PC")
+        endif()
+        set(_py_lib_dir "${_py}/lib/x64")
+    endif()
+
+    target_include_directories(${name} SYSTEM PRIVATE ${_py_inc_dirs})
+
+    # Detect exact version from patchlevel.h (and free-threaded "t" builds in TD 2026 / Python 3.13+).
+    list(GET _py_inc_dirs 0 _py_primary_inc)
+    set(_py_maj "")
+    set(_py_min "")
+    if(EXISTS "${_py_primary_inc}/patchlevel.h")
+        file(STRINGS "${_py_primary_inc}/patchlevel.h" _py_lines REGEX "^#define[ \t]+PY_(MAJOR|MINOR)_VERSION[ \t]+[0-9]+")
+        foreach(_l IN LISTS _py_lines)
+            if(_l MATCHES "PY_MAJOR_VERSION[ \t]+([0-9]+)")
+                set(_py_maj "${CMAKE_MATCH_1}")
+            elseif(_l MATCHES "PY_MINOR_VERSION[ \t]+([0-9]+)")
+                set(_py_min "${CMAKE_MATCH_1}")
+            endif()
+        endforeach()
+    endif()
+
+    set(_py_lib "")
+    set(_py_free_threaded FALSE)
+    if(_py_maj AND _py_min)
+        set(_py_candidates "")
+        if(_td_install_dir AND EXISTS "${_td_install_dir}/bin/python${_py_maj}${_py_min}t.dll")
+            list(APPEND _py_candidates "python${_py_maj}${_py_min}t")
+        elseif(_td_install_dir AND EXISTS "${_td_install_dir}/bin/python${_py_maj}${_py_min}.dll")
+            list(APPEND _py_candidates "python${_py_maj}${_py_min}")
+        else()
+            list(APPEND _py_candidates "python${_py_maj}${_py_min}" "python${_py_maj}${_py_min}t")
+        endif()
+        foreach(_cand IN LISTS _py_candidates)
+            if(EXISTS "${_py_lib_dir}/${_cand}.lib")
+                set(_py_lib "${_py_lib_dir}/${_cand}.lib")
+                if(_cand MATCHES "t$")
+                    set(_py_free_threaded TRUE)
+                endif()
+                break()
+            endif()
+        endforeach()
+    endif()
+    if(NOT _py_lib)
+        # Fallback: newest python3XY.lib (skip bare python3.lib stub and *_d debug libs).
+        file(GLOB _pylibs "${_py_lib_dir}/python3*.lib")
+        list(FILTER _pylibs INCLUDE REGEX "python3[0-9]+t?\\.lib$")
+        list(SORT _pylibs COMPARE NATURAL ORDER DESCENDING)
+        if(_pylibs)
+            list(GET _pylibs 0 _py_lib)
+            if(_py_lib MATCHES "t\\.lib$")
+                set(_py_free_threaded TRUE)
+            endif()
+        endif()
+    endif()
+
+    if(_py_lib)
+        target_link_libraries(${name} PRIVATE "${_py_lib}")
+        message(STATUS "Python import library: ${_py_lib}")
+    endif()
+    target_link_directories(${name} PRIVATE "${_py_lib_dir}")
+    target_compile_definitions(${name} PRIVATE Py_NO_LINK_LIB)
+    if(_py_free_threaded)
+        target_compile_definitions(${name} PRIVATE Py_GIL_DISABLED=1)
+    endif()
+    if(MSVC)
+        # TouchDesigner's Python is always a Release build; /MDd defines _DEBUG -> Py_DEBUG ABI mismatch.
+        set_target_properties(${name} PROPERTIES MSVC_RUNTIME_LIBRARY "MultiThreadedDLL")
     endif()
 endfunction()
 
 # ---------------------------------------------------------------------------------------------
 # td_plugin_use_opencv — vendored OpenCV (headers + import libs), as shipped with TD samples
-# Links non-debug Win64 import libs; runtime DLLs are staged via td_plugin_add_runtime_dll.
+# Supports OpenCV 4.x (TD 2025) and 5.x (TD 2026), version-matches requested COMPONENTS against
+# opencv2/core/version.hpp, and uses Release CRT on MSVC so Debug builds link cleanly.
 # ---------------------------------------------------------------------------------------------
 function(td_plugin_use_opencv name)
     cmake_parse_arguments(TDC "" "" "COMPONENTS" ${ARGN})
@@ -673,25 +823,70 @@ function(td_plugin_use_opencv name)
     if(NOT _cv)
         message(FATAL_ERROR "td_plugin_use_opencv(${name}): 3rdParty/opencv not found")
     endif()
-    target_include_directories(${name} PRIVATE "${_cv}/include")
+
+    # Locate the OpenCV include root (TD 2026 uses include/opencv5, TD 2025 uses include/ or include/opencv4).
+    set(_cv_inc "${_cv}/include")
+    foreach(_cand "${_cv}/include/opencv5" "${_cv}/include/opencv4" "${_cv}/include")
+        if(EXISTS "${_cand}/opencv2/core/version.hpp")
+            set(_cv_inc "${_cand}")
+            break()
+        endif()
+    endforeach()
+    target_include_directories(${name} SYSTEM PRIVATE "${_cv_inc}")
+
+    set(_cv_maj "")
+    set(_cv_min "")
+    set(_cv_rev "")
+    if(EXISTS "${_cv_inc}/opencv2/core/version.hpp")
+        file(STRINGS "${_cv_inc}/opencv2/core/version.hpp" _cv_lines REGEX "^#define[ \t]+CV_VERSION_(MAJOR|MINOR|REVISION)[ \t]+[0-9]+")
+        foreach(_l IN LISTS _cv_lines)
+            if(_l MATCHES "CV_VERSION_MAJOR[ \t]+([0-9]+)")
+                set(_cv_maj "${CMAKE_MATCH_1}")
+            elseif(_l MATCHES "CV_VERSION_MINOR[ \t]+([0-9]+)")
+                set(_cv_min "${CMAKE_MATCH_1}")
+            elseif(_l MATCHES "CV_VERSION_REVISION[ \t]+([0-9]+)")
+                set(_cv_rev "${CMAKE_MATCH_1}")
+            endif()
+        endforeach()
+        if(NOT _cv_maj STREQUAL "" AND NOT _cv_min STREQUAL "" AND NOT _cv_rev STREQUAL "")
+            message(STATUS "OpenCV ${_cv_maj}.${_cv_min}.${_cv_rev} (${_cv_inc})")
+        endif()
+    endif()
+
     file(GLOB _cvlibs "${_cv}/lib/Win64/*.lib" "${_cv}/lib/*.lib")
     list(FILTER _cvlibs EXCLUDE REGEX "[0-9]d\\.lib$")   # debug import libs end in <version>d.lib
     if(TDC_COMPONENTS)
-        # Link only what was asked for (e.g. COMPONENTS core imgproc): fewer import libraries, fewer
-        # DLL dependencies for the loader to resolve when TouchDesigner maps the plugin.
+        # Link only what was asked for (e.g. COMPONENTS core imgproc): prefer exact version match first.
         set(_wanted "")
+        set(_ver_tag "${_cv_maj}${_cv_min}${_cv_rev}")
         foreach(_c IN LISTS TDC_COMPONENTS)
-            foreach(_l IN LISTS _cvlibs)
-                get_filename_component(_ln "${_l}" NAME_WE)
-                if(_ln MATCHES "^opencv_${_c}[0-9]*$" OR _ln MATCHES "^opencv_world[0-9]*$")
-                    list(APPEND _wanted "${_l}")
-                endif()
-            endforeach()
+            set(_matched FALSE)
+            if(_ver_tag)
+                foreach(_l IN LISTS _cvlibs)
+                    get_filename_component(_ln "${_l}" NAME_WE)
+                    if(_ln STREQUAL "opencv_${_c}${_ver_tag}" OR _ln STREQUAL "opencv_world${_ver_tag}")
+                        list(APPEND _wanted "${_l}")
+                        set(_matched TRUE)
+                    endif()
+                endforeach()
+            endif()
+            if(NOT _matched)
+                foreach(_l IN LISTS _cvlibs)
+                    get_filename_component(_ln "${_l}" NAME_WE)
+                    if(_ln MATCHES "^opencv_${_c}[0-9]*$" OR _ln MATCHES "^opencv_world[0-9]*$")
+                        list(APPEND _wanted "${_l}")
+                    endif()
+                endforeach()
+            endif()
         endforeach()
         list(REMOVE_DUPLICATES _wanted)
         set(_cvlibs ${_wanted})
     endif()
     target_link_libraries(${name} PRIVATE ${_cvlibs})
+    if(MSVC)
+        # TouchDesigner ships Release builds of OpenCV; use Release CRT so Debug builds link cleanly too.
+        set_target_properties(${name} PROPERTIES MSVC_RUNTIME_LIBRARY "MultiThreadedDLL")
+    endif()
     file(GLOB _cvdlls "${_cv}/bin/*.dll" "${_cv}/lib/Win64/*.dll")
     if(_cvdlls)
         td_plugin_add_runtime_dll(${name} ${_cvdlls})
@@ -712,12 +907,13 @@ function(_td_add_console name target kind)
     endif()
     add_executable(${target} ${TDT_SOURCES})
     get_target_property(_src ${name} TD_PLUGIN_SOURCES_DIR)
-    target_include_directories(${target} PRIVATE "${_src}" "${TD_SDK_INCLUDE_DIR}")
+    target_include_directories(${target} PRIVATE "${_src}")
+    target_include_directories(${target} SYSTEM PRIVATE "${TD_SDK_INCLUDE_DIR}")
     get_target_property(_defs ${name} COMPILE_DEFINITIONS)
     if(_defs)
-        # A DYNAMIC plugin defines TD_PLUGIN_FFTW3_DYNAMIC ("fftwf_* comes from LoadLibrary, not the
+        # A DYNAMIC plugin defines TD_PLUGIN_FFTW3_DYNAMIC=1 ("fftwf_* comes from LoadLibrary, not the
         # linker"). These executables link FFTW3 below, so inheriting that marker would be a lie.
-        list(REMOVE_ITEM _defs TD_PLUGIN_FFTW3_DYNAMIC)
+        list(FILTER _defs EXCLUDE REGEX "^TD_PLUGIN_FFTW3_DYNAMIC(=.*)?$")
         target_compile_definitions(${target} PRIVATE ${_defs})
     endif()
     get_target_property(_opts ${name} COMPILE_OPTIONS)

@@ -30,7 +30,8 @@ int main()
     m.process(chans, 2, n, 16.7, p, out);
     NEAR(out[0], 0.5, 0.01);
 
-    // smoothing: a release of 100 ms at 60 fps decays by exp(-16.7/100) per frame
+    // smoothing: a release of 100 ms at 60 fps decays by exp(-16.7/100) per frame,
+    // and two half-steps equal one full step (audio-time invariance).
     p.peak = false; p.smooth = true; p.attackMs = 0.0; p.releaseMs = 100.0;
     m.reset();
     m.process(chans, 2, n, 16.7, p, out);                    // attack 0 ms: jumps straight up
@@ -38,6 +39,21 @@ int main()
     const float* silent[2] = { zero.data(), zero.data() };
     m.process(silent, 2, n, 16.7, p, out);
     NEAR(out[0], start * std::exp(-16.7 / 100.0), 1e-5);
+    const float oneStep = out[0];
+    m.reset();
+    m.process(chans, 2, n, 16.7, p, out);
+    m.process(silent, 2, n, 8.35, p, out);
+    m.process(silent, 2, n, 8.35, p, out);
+    NEAR(out[0], oneStep, 1e-5);
+
+    // empty input: Job::fill with n == 0 must be safe (no nullptr memcpy UB)
+    {
+        rt::Job emptyJob;
+        emptyJob.fill(chans, 2, 0);
+        CHECK(emptyJob.channels == 2 && emptyJob.samples == 0);
+        emptyJob.fill(nullptr, 0, 0);
+        CHECK(emptyJob.channels == 0 && emptyJob.samples == 0);
+    }
 
     // triple buffer: latest wins, nothing torn, the last publish is visible
     rt::TripleBuffer<int> tb;

@@ -116,6 +116,23 @@ LogLevel = debug
         s = core.parse_settings('[DevMode]\nx=1\n', 'h')
         self.assertTrue(s['dev_mode'])
 
+    def test_find_visual_studio_single_json_call(self):
+        """2.3.0: find_visual_studio uses ONE vswhere -format json call with -requires."""
+        calls = []
+        payload = json.dumps([{'installationPath': 'C:\\VS\\18', 'displayName': 'Visual Studio 2026'}])
+        saved_path, saved_run = core._vswhere_path, core._run_quiet
+        core._vswhere_path = lambda: 'vswhere.exe'
+        core._run_quiet = lambda args, timeout=20: (calls.append(args), (0, payload, ''))[1]
+        try:
+            path, name = core.find_visual_studio()
+        finally:
+            core._vswhere_path, core._run_quiet = saved_path, saved_run
+        self.assertEqual(len(calls), 1)
+        self.assertIn('-requires', calls[0])
+        self.assertIn('-format', calls[0])
+        self.assertIn('json', calls[0])
+        self.assertEqual((path, name), ('C:\\VS\\18', 'Visual Studio 2026'))
+
 
 class TemplateTests(unittest.TestCase):
     """load_templates / render_source / #__OP_*__# placeholder completeness (API 10)."""
@@ -173,6 +190,12 @@ class CMakeTests(unittest.TestCase):
         """Empty features must omit the FEATURES keyword (no trailing space before ')')."""
         text = CMakeBlocks.assemble('X', 'POP', 'C:/PB')
         self.assertIn('td_add_plugin(X FAMILY POP)', text)
+
+    def test_assemble_normalizes_windows_backslashes(self):
+        """2.3.0: Windows paths in PLUGIN_BUILDER_DIR must use forward slashes (CMake parses \\U/\\t as escapes)."""
+        text = CMakeBlocks.assemble('X', 'CHOP', r'C:\Users\Z\PluginBuilder_V2')
+        self.assertIn('set(PLUGIN_BUILDER_DIR "C:/Users/Z/PluginBuilder_V2")', text)
+        self.assertNotIn('\\', text.split('set(PLUGIN_BUILDER_DIR')[1].splitlines()[0])
 
     def test_module_exists(self):
         """Shared CMake modules must ship with the repo (CMakeBlocks includes them by path)."""
@@ -232,6 +255,29 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertEqual(len(d), 2)
         self.assertEqual(d[0]['line'], 12)
         self.assertIn('could not find', d[0]['message'])
+
+    def test_cl_cmd_nvcc_and_multi_cmake(self):
+        """2.3.0: cl Command line errors/warnings, nvcc fatal/#code, and distinct CMake errors on the same line."""
+        lines = [
+            "cl : Command line error D8016 : '/ZI' and '/O2' command-line options are incompatible\n",
+            "cl : Command line warning D9025 : overriding '/W3' with '/W4'\n",
+            "kernel.cu(42): error #20: identifier \"foo\" is undefined\n",
+            "nvcc fatal   : Unsupported gpu architecture 'compute_10'\n",
+            "CMake Error at CMakeLists.txt:12 (message):\n",
+            "  first error message\n",
+            "\n",
+            "CMake Error at CMakeLists.txt:12 (message):\n",
+            "  second distinct error message\n",
+            "\n",
+        ]
+        d = core.parse_diagnostics(lines)
+        self.assertEqual(len(d), 6)
+        self.assertEqual((d[0]['severity'], d[0]['code']), ('error', 'D8016'))
+        self.assertEqual((d[1]['severity'], d[1]['code']), ('warning', 'D9025'))
+        self.assertEqual((d[2]['severity'], d[2]['line'], d[2]['code']), ('error', 42, 'NVCC#20'))
+        self.assertEqual((d[3]['severity'], d[3]['file'], d[3]['code']), ('error', 'nvcc', 'NVCC'))
+        self.assertEqual(d[4]['message'], 'first error message')
+        self.assertEqual(d[5]['message'], 'second distinct error message')
 
 
 class FileTests(unittest.TestCase):
@@ -351,6 +397,7 @@ class RunnerTests(unittest.TestCase):
             k32.CloseHandle(h)
         runner.shutdown()
         self.assertTrue(done, 'the killed job never reported done')
+        self.assertTrue(job.cancelled, 'kill_current must mark the running job cancelled')
         self.assertTrue(gone, 'the grandchild process survived Cancel')
 
     def test_cancel_pending_also_cancels_a_job_already_taken_from_the_queue(self):
@@ -368,20 +415,26 @@ class RunnerTests(unittest.TestCase):
         self.assertIsNone(runner._jobs.get_nowait())
 
     def test_env_failure_is_reported(self):
-        """env_factory raising (e.g. missing vcvarsall) emits ('env', False, msg) as the first event."""
+        """env_factory raising (e.g. missing vcvarsall) emits ('env', False, msg) and drains queued jobs."""
         def bad():
             raise RuntimeError('no vcvarsall')
         runner = core.BuildRunner(bad, capture_output=True, use_job_object=False)
+        done = []
+        j1 = runner.submit(core.BuildJob('build', ['x'], os.getcwd(), on_done=done.append))
+        j2 = runner.submit(core.BuildJob('build', ['y'], os.getcwd(), on_done=done.append))
         runner.start()
         import time
         events = []
         t0 = time.time()
-        while not events and time.time() - t0 < 10:
+        while len(done) < 2 and time.time() - t0 < 10:
             events += runner.poll()
             time.sleep(0.01)
         runner.shutdown()
         self.assertEqual(events[0][0], 'env')
         self.assertFalse(events[0][1])
+        self.assertEqual([j.id for j in done], [j1.id, j2.id])
+        self.assertEqual((j1.returncode, j2.returncode), (-1, -1))
+        self.assertFalse(runner.busy)
 
 
 class DeployTests(unittest.TestCase):
@@ -442,6 +495,13 @@ class DeployTests(unittest.TestCase):
         self.assertEqual(dropped, 50)
         self.assertEqual(text.count('\n'), 201)
         self.assertIn('50 more line(s)', text)
+
+    def test_windows_documents_dir(self):
+        """2.3.0: resolves Windows Known Folder Documents (honours OneDrive redirection) with safe fallback."""
+        docs = core.windows_documents_dir()
+        self.assertTrue(bool(docs))
+        if sys.platform == 'win32':
+            self.assertTrue(os.path.isdir(docs), docs)
 
 
 class TdInstallTests(unittest.TestCase):
@@ -522,18 +582,34 @@ class ParamGenTests(unittest.TestCase):
         self.assertIn('Mode mode = Mode::Peak;', h)
         self.assertNotIn('reset', h.split('struct Values')[1].split('};')[0])        # pulses carry no value
         self.assertIn('static_assert(sizeof(kModeNames)', c)
-        self.assertIn('v.gain = std::clamp(inputs->getParDouble(GainName), 0.0, 10.0);', c)
+        self.assertIn('#include <cmath>', c)
+        self.assertIn('std::isfinite(raw) ? std::clamp(raw, 0.0, 10.0) : Values{}.gain;', c)
         self.assertIn('state->setEnableState(AttackmsName, static_cast<bool>(v.smooth));', c)
         self.assertIn('manager->appendPulse(np);', c)
         # menus fall back to the default on an out-of-range stored index
         self.assertIn('static_cast<int>(Mode::COUNT)) ? Values{}.mode', c)
+
+    def test_header_and_help(self):
+        spec = {'pages': [{'name': 'Main', 'pars': [
+            {'name': 'Sec', 'label': 'Section', 'type': 'header', 'help': 'Divider'},
+            {'name': 'Gain', 'type': 'float', 'default': 1.0, 'help': 'Linear gain'},
+            {'name': 'Mode', 'type': 'menu', 'items': [['A', 'A']], 'help': 'Pick mode'},
+        ]}]}
+        h, c = ParamGen.generate(spec)
+        self.assertNotIn('sec', h.split('struct Values')[1].split('};')[0])
+        self.assertIn('manager->appendHeader(np);', c)
+        self.assertIn('np.help = "Linear gain";', c)
+        self.assertIn('sp.help = "Pick mode";', c)
 
     def test_validation(self):
         bad = [{'pages': []},
                {'pages': [{'name': 'P', 'pars': [{'name': 'gain', 'type': 'float'}]}]},          # not Capitalised
                {'pages': [{'name': 'P', 'pars': [{'name': 'Gain', 'type': 'string'}]}]},         # unsupported type
                {'pages': [{'name': 'P', 'pars': [{'name': 'Gain', 'type': 'float'}, {'name': 'Gain', 'type': 'int'}]}]},
-               {'pages': [{'name': 'P', 'pars': [{'name': 'Mode', 'type': 'menu', 'items': [['A', 'a']], 'default': 'B'}]}]}]
+               {'pages': [{'name': 'P', 'pars': [{'name': 'Mode', 'type': 'menu', 'items': [['A', 'a']], 'default': 'B'}]}]},
+               {'pages': [{'name': 'P', 'pars': [{'name': 'Mode', 'type': 'menu', 'items': [['A', 'a'], ['A', 'b']]}]}]},
+               {'pages': [{'name': 'P', 'pars': [{'name': 'Gain', 'type': 'float', 'min': 5, 'max': 1}]}]},
+               {'pages': [{'name': 'P', 'pars': [{'name': 'Gain', 'type': 'float', 'clamp': [10, 0]}]}]}]
         for spec in bad:
             with self.assertRaises(ParamGen.SpecError):
                 ParamGen.generate(spec)

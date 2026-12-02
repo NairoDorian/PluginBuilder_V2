@@ -40,6 +40,17 @@ for dat_name, file_name in expected.items():
 for p in problems:
     print('[Deploy] WARNING:', p)
 
+# Optional: sync ParamGen DAT if this .toe embeds one (otherwise PluginBuilderExt loads source/ParamGen.py from disk).
+pg_dat = PluginBuilderComp.op('ParamGen') or PluginBuilderComp.op('builder/ParamGen')
+if pg_dat is not None:
+    pg_file = getattr(pg_dat.par, 'file', None)
+    if pg_file is None or not str(pg_file.eval()).replace('\\', '/').endswith('source/ParamGen.py'):
+        print(f'[Deploy] WARNING: optional DAT ParamGen is not linked to source/ParamGen.py (par.file = {pg_file.eval() if pg_file else None})')
+    try:
+        pg_dat.par.syncfile = True
+    except Exception:  # noqa: BLE001
+        pass
+
 # 2. Reset creation parameters to defaults
 #    EnableCreatePars() re-enables the create UI (create_plugin disables it outside DevMode);
 #    status pars are cleared so the shipped .tox opens clean.

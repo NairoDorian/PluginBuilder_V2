@@ -35,10 +35,10 @@ Contracts (stable, depended on by Plugin_FFT and tests/test_core.py)
 * Sibling repo ../Plugin_FFT is a consumer of this SDK contract (FFTW3 3.3.11-avx2
   DYNAMIC layout, API-10 headers). It is referenced only for context — never modified here.
 
-Known facts: API 10 headers; toolchain = CMake + Ninja + MSVC; 29 unit tests in
-tests/test_core.py must stay green; version v2.1.4. 2.1.1 added hot-reload
-parameter-definition refresh (_reload_loader_fresh, discovered via Plugin_FFT's
-Planner=Patient menu changing at runtime).
+Known facts: CHOP API 10 / Common API 3 headers (TD 2025.33230); toolchain = CMake + Ninja + MSVC;
+unit tests live in tests/test_core.py and tests/test_ext.py; version v2.3.0. 2.1.1 added hot-reload
+parameter-definition refresh (_reload_loader_fresh, discovered via Plugin_FFT's Planner=Patient menu
+changing at runtime).
 """
 
 import configparser
@@ -63,6 +63,7 @@ FAMILIES = ('CHOP', 'TOP', 'DAT', 'SOP', 'POP')
 _LEGACY_TEMPLATE_MAP = {
     'BasicCHOP':           {'family': 'CHOP', 'features': []},
     'CHOPWithPythonClass': {'family': 'CHOP', 'features': ['python']},
+    'RealtimeCHOP':        {'family': 'CHOP', 'features': []},
     'CPUMemoryTOP':        {'family': 'TOP',  'features': []},
     'CudaTOP':             {'family': 'TOP',  'features': ['cuda']},
     'BasicDAT':            {'family': 'DAT',  'features': []},
@@ -220,20 +221,57 @@ def _run_quiet(args, timeout=20):
 def find_visual_studio():
     """Return (installationPath, displayName) of the newest VS with the C++ x64 toolset, or (None, None).
 
-    Uses vswhere.exe (ships with VS Installer). Pre-release installs are included
-    so preview VS builds work. Consumed by discover_toolchain.
+    Uses a single vswhere.exe -format json call (ships with VS Installer) so installationPath and
+    displayName always come from the same filtered instance and startup pays only one process.
+    Pre-release installs are included so preview VS builds work. Consumed by discover_toolchain.
     """
     vswhere = _vswhere_path()
     if not vswhere:
         return None, None
     code, out, _ = _run_quiet([vswhere, '-latest', '-products', '*', '-prerelease',
                                '-requires', 'Microsoft.VisualStudio.Component.VC.Tools.x86.x64',
-                               '-property', 'installationPath'])
-    path = out.strip().splitlines()[0].strip() if code == 0 and out.strip() else None
+                               '-format', 'json'])
+    if code != 0 or not out.strip():
+        return None, None
+    try:
+        items = json.loads(out)
+    except Exception:  # noqa: BLE001
+        return None, None
+    if not isinstance(items, list) or not items:
+        return None, None
+    inst = items[0] if isinstance(items[0], dict) else {}
+    path = (inst.get('installationPath') or '').strip() or None
     if not path:
         return None, None
-    _, name, _ = _run_quiet([vswhere, '-latest', '-products', '*', '-prerelease', '-property', 'displayName'])
-    return path, (name.strip() or 'Visual Studio')
+    name = (inst.get('displayName') or '').strip() or 'Visual Studio'
+    return path, name
+
+
+def windows_documents_dir(fallback_home=None):
+    """Return the user's real Documents folder (honouring OneDrive / Known Folder redirection on Windows).
+
+    TouchDesigner loads user-wide plugins from the Windows Documents Known Folder, which may live at
+    %USERPROFILE%/OneDrive/Documents rather than %USERPROFILE%/Documents. Uses a private ctypes WinDLL
+    call to shell32.SHGetFolderPathW(CSIDL_PERSONAL=5) with zero subprocess overhead, falling back to
+    <home>/Documents on non-Windows or if the shell query fails.
+    """
+    if sys.platform == 'win32':
+        try:
+            import ctypes
+            from ctypes import wintypes
+            shell32 = ctypes.WinDLL('shell32', use_last_error=True)
+            shell32.SHGetFolderPathW.argtypes = [
+                wintypes.HWND, ctypes.c_int, wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR
+            ]
+            shell32.SHGetFolderPathW.restype = ctypes.c_long
+            CSIDL_PERSONAL = 5
+            buf = ctypes.create_unicode_buffer(260)
+            if shell32.SHGetFolderPathW(None, CSIDL_PERSONAL, None, 0, buf) == 0 and buf.value:
+                return os.path.normpath(buf.value)
+        except Exception:  # noqa: BLE001
+            pass
+    home = fallback_home or os.environ.get('USERPROFILE') or os.path.expanduser('~')
+    return os.path.normpath(os.path.join(home, 'Documents'))
 
 
 def discover_toolchain(settings_paths, extra_search_dirs=()):
@@ -325,14 +363,19 @@ def capture_vc_env(vcvarsall, arch='x64', extra_path_dirs=(), extra_env=None, ti
         if '=' in line and not line.startswith('='):
             k, v = line.split('=', 1)
             env[k] = v
-    if r.returncode != 0 or 'VCToolsInstallDir' not in env and 'VCINSTALLDIR' not in env:
+    if r.returncode != 0 or ('VCToolsInstallDir' not in env and 'VCINSTALLDIR' not in env):
         raise RuntimeError(f'vcvarsall did not initialise the MSVC environment (exit {r.returncode}). '
                            f'Output: {(r.stdout or r.stderr)[-400:]}')
     path_parts = [d for d in extra_path_dirs if d] + [env.get('PATH', env.get('Path', ''))]
     env['PATH'] = ';'.join(p for p in path_parts if p)
     env.pop('Path', None)
     if extra_env:
-        env.update({k: str(v) for k, v in extra_env.items()})
+        # Windows env var names are case-insensitive: drop case-differing duplicates before inserting.
+        for k, v in extra_env.items():
+            kl = k.lower()
+            for existing in [ek for ek in env if ek.lower() == kl and ek != k]:
+                env.pop(existing, None)
+            env[k] = str(v)
     return env
 
 
@@ -520,74 +563,103 @@ def write_plugin_manifest(project_dir, manifest):
 # =================================================================================================
 
 _RX_MSVC = re.compile(r'^(?P<file>.+?)\((?P<line>\d+)(?:,(?P<col>\d+))?\)\s*:\s*(?P<sev>fatal error|error|warning)\s+(?P<code>[A-Z]+\d+)\s*:\s*(?P<msg>.*)$')
+_RX_CL_CMD = re.compile(r'^cl\s*:\s*Command line\s+(?P<sev>fatal error|error|warning)\s+(?P<code>D\d+)\s*:\s*(?P<msg>.*)$')
 _RX_LINK = re.compile(r'^(?P<file>[^:]*?)\s*:\s*(?P<sev>fatal error|error|warning)\s+(?P<code>LNK\d+)\s*:\s*(?P<msg>.*)$')
 _RX_CMAKE = re.compile(r'^CMake (?P<sev>Error|Warning)(?: \(dev\))? at (?P<file>.+?):(?P<line>\d+)')
 _RX_CMAKE_PLAIN = re.compile(r'^CMake (?P<sev>Error|Warning):\s*(?P<msg>.*)$')
 _RX_NINJA = re.compile(r'^ninja: (?P<sev>error|warning):\s*(?P<msg>.*)$')
-_RX_NVCC = re.compile(r'^(?P<file>.+?)\((?P<line>\d+)\)\s*:\s*(?P<sev>error|warning)\s*:\s*(?P<msg>.*)$')
+_RX_NVCC = re.compile(r'^(?P<file>.+?)\((?P<line>\d+)\)\s*:\s*(?P<sev>error|warning)\s*(?:#(?P<code>\d+(?:-[A-Za-z0-9_]+)?))?\s*:\s*(?P<msg>.*)$')
+_RX_NVCC_FATAL = re.compile(r'^nvcc\s+(?P<sev>fatal|error|warning)\s*:\s*(?P<msg>.*)$')
 
 
 def parse_diagnostics(lines):
-    """Parse compiler/linker/CMake/Ninja output lines into dicts: {severity, file, line, col, code, message, raw}.
+    """Parse compiler/linker/CMake/Ninja/NVCC output lines into dicts: {severity, file, line, col, code, message, raw}.
 
-    Order tried per line: MSVC (file(line,col): error Cxxxx) -> LNK -> "CMake Error at
-    file:line" (body grabbed from the next two-space-indented line) -> plain
-    "CMake Error: ..." -> "ninja: error:" -> NVCC. Exact duplicates are dropped
-    (dedupe_consecutive is for the human-readable rendering path). Used by
-    build/compile on_done in PluginBuilderExt and dev/ci.py:build_project;
-    tests/test_core.py:DiagnosticsTests covers MSVC+linker and CMake cases.
+    Order tried per line: MSVC (file(line,col): error Cxxxx) -> MSVC command-line (cl : Command line
+    error Dxxxx) -> LNK -> "CMake Error at file:line" (body grabbed from the next two-space-indented
+    line before deduping so two distinct errors on the same line are both kept) -> plain
+    "CMake Error: ..." -> "ninja: error:" -> NVCC file/fatal. Exact duplicates are dropped
+    (dedupe_consecutive is for the human-readable rendering path). Used by build/compile on_done in
+    PluginBuilderExt and dev/ci.py:build_project; tests/test_core.py:DiagnosticsTests covers all cases.
     """
     diags = []
     seen = set()
     pending_cmake = None
+
+    def _emit(item):
+        key = (item['severity'], item['file'], item['line'], item['code'], item['message'])
+        if key not in seen:
+            seen.add(key)
+            diags.append(item)
+
+    def _flush_cmake():
+        nonlocal pending_cmake
+        if pending_cmake is not None:
+            _emit(pending_cmake)
+            pending_cmake = None
+
     for raw in lines:
         line = raw.rstrip('\r\n')
         d = None
+        is_cmake_block = False
         m = _RX_MSVC.match(line)
         if m:
             d = {'severity': 'error' if 'error' in m.group('sev') else 'warning', 'file': m.group('file').strip(),
                  'line': int(m.group('line')), 'col': int(m.group('col') or 0), 'code': m.group('code'),
                  'message': m.group('msg').strip()}
         else:
-            m = _RX_LINK.match(line)
+            m = _RX_CL_CMD.match(line)
             if m:
-                d = {'severity': 'error' if 'error' in m.group('sev') else 'warning', 'file': m.group('file').strip(),
+                d = {'severity': 'error' if 'error' in m.group('sev') else 'warning', 'file': 'cl',
                      'line': 0, 'col': 0, 'code': m.group('code'), 'message': m.group('msg').strip()}
             else:
-                m = _RX_CMAKE.match(line)
+                m = _RX_LINK.match(line)
                 if m:
-                    d = {'severity': m.group('sev').lower(), 'file': m.group('file'), 'line': int(m.group('line')),
-                         'col': 0, 'code': 'CMAKE', 'message': ''}
-                    pending_cmake = d
+                    d = {'severity': 'error' if 'error' in m.group('sev') else 'warning', 'file': m.group('file').strip(),
+                         'line': 0, 'col': 0, 'code': m.group('code'), 'message': m.group('msg').strip()}
                 else:
-                    m = _RX_CMAKE_PLAIN.match(line)
+                    m = _RX_CMAKE.match(line)
                     if m:
-                        d = {'severity': m.group('sev').lower(), 'file': 'CMakeLists.txt', 'line': 0, 'col': 0,
-                             'code': 'CMAKE', 'message': m.group('msg').strip()}
+                        d = {'severity': m.group('sev').lower(), 'file': m.group('file'), 'line': int(m.group('line')),
+                             'col': 0, 'code': 'CMAKE', 'message': ''}
+                        is_cmake_block = True
                     else:
-                        m = _RX_NINJA.match(line)
+                        m = _RX_CMAKE_PLAIN.match(line)
                         if m:
-                            d = {'severity': m.group('sev'), 'file': 'build.ninja', 'line': 0, 'col': 0,
-                                 'code': 'NINJA', 'message': m.group('msg').strip()}
+                            d = {'severity': m.group('sev').lower(), 'file': 'CMakeLists.txt', 'line': 0, 'col': 0,
+                                 'code': 'CMAKE', 'message': m.group('msg').strip()}
                         else:
-                            m = _RX_NVCC.match(line)
+                            m = _RX_NINJA.match(line)
                             if m:
-                                d = {'severity': m.group('sev'), 'file': m.group('file').strip(),
-                                     'line': int(m.group('line')), 'col': 0, 'code': 'NVCC',
-                                     'message': m.group('msg').strip()}
+                                d = {'severity': m.group('sev'), 'file': 'build.ninja', 'line': 0, 'col': 0,
+                                     'code': 'NINJA', 'message': m.group('msg').strip()}
+                            else:
+                                m = _RX_NVCC.match(line)
+                                if m:
+                                    code = f"NVCC#{m.group('code')}" if m.group('code') else 'NVCC'
+                                    d = {'severity': m.group('sev'), 'file': m.group('file').strip(),
+                                         'line': int(m.group('line')), 'col': 0, 'code': code,
+                                         'message': m.group('msg').strip()}
+                                else:
+                                    m = _RX_NVCC_FATAL.match(line)
+                                    if m:
+                                        sev = 'error' if m.group('sev') in ('fatal', 'error') else 'warning'
+                                        d = {'severity': sev, 'file': 'nvcc', 'line': 0, 'col': 0,
+                                             'code': 'NVCC', 'message': m.group('msg').strip()}
         if d is None:
             # CMake error bodies follow the header line indented by two spaces
             if pending_cmake is not None and line.startswith('  ') and not pending_cmake['message']:
                 pending_cmake['message'] = line.strip()
             elif not line.strip():
-                pending_cmake = None
+                _flush_cmake()
             continue
+        _flush_cmake()
         d['raw'] = line
-        key = (d['severity'], d['file'], d['line'], d['code'], d['message'])
-        if key in seen:
-            continue
-        seen.add(key)
-        diags.append(d)
+        if is_cmake_block:
+            pending_cmake = d
+        else:
+            _emit(d)
+    _flush_cmake()
     return diags
 
 
@@ -767,8 +839,8 @@ def read_sdk_versions(include_dir):
     """API versions of the headers PluginBuilder compiles against.
 
     Reads <include_dir>/<FAMILY>_CPlusPlusBase.h for `<Family>CPlusPlusAPIVersion`
-    and CPlusPlus_Common.h for OP_CommonAPIVersion. Current baseline: API 10 family
-    headers, Common = 2 (tests/test_core.py:SdkTests asserts CHOP >= 10).
+    and CPlusPlus_Common.h for OP_CommonAPIVersion. Current baseline: CHOP API 10,
+    Common = 3 (tests/test_core.py:SdkTests asserts CHOP >= 10, Common >= 3).
     Compared against the running TD by PluginBuilderExt._check_sdk_versions.
     """
     versions = {}
@@ -1283,13 +1355,18 @@ class BuildRunner:
         return n
 
     def kill_current(self):
-        """Stop the running subprocess job and its whole process tree. True when something was running.
+        """Stop the running job and its whole process tree. True when something was running.
 
         2.2.1: with a job object, TerminateJobObject kills the tree (cmd -> cmake/ninja -> cl.exe / link.exe).
-        Popen.kill() alone stopped only the direct child, so Cancel Build left the compilers running (holding
-        .obj/.pdb locks the next build then tripped over) until the runner itself shut down.
+        2.3.0: marks the running job `cancelled = True` under `_lock` so on_done callbacks recognise a user
+        Cancel instead of reporting 'BUILD FAILED' + an error badge when the terminated child exits non-zero.
         """
-        p = self._proc
+        with self._lock:
+            cur = self._current
+            p = self._proc
+            if cur is not None:
+                cur.cancelled = True
+        killed = False
         if p is not None and p.poll() is None:
             if self._job_obj is not None:
                 self._job_obj.terminate()
@@ -1297,8 +1374,8 @@ class BuildRunner:
                 p.kill()
             except Exception:  # noqa: BLE001
                 pass
-            return True
-        return False
+            killed = True
+        return killed or (cur is not None)
 
     # ---- polling (main thread) --------------------------------------------------------------
     def poll(self, max_events=10000):
@@ -1328,6 +1405,20 @@ class BuildRunner:
             self._env_error = str(e)
             self._env_ready.set()
             self._events.put(('env', False, str(e)))
+            # Drain any jobs submitted before env setup failed so callers do not hang with busy=True.
+            try:
+                while True:
+                    self._jobs.get_nowait()
+            except queue.Empty:
+                pass
+            with self._lock:
+                for j in self._pending:
+                    if not j.cancelled:
+                        j.error = e
+                        j.returncode = -1
+                        self._events.put(('done', j))
+                self._pending.clear()
+                self.pending_count = 0
             return
         while not self._stop.is_set():
             job = self._jobs.get()
@@ -1337,12 +1428,12 @@ class BuildRunner:
                 self.pending_count = max(0, self.pending_count - 1)
                 if job in self._pending:
                     self._pending.remove(job)
-            if job.cancelled:
-                continue
+                if job.cancelled:
+                    continue
+                self._current = job
             self._run_job(job)
 
     def _run_job(self, job):
-        self._current = job
         job.started = time.perf_counter()
         self._events.put(('start', job))
         if job.func is not None:
@@ -1351,36 +1442,59 @@ class BuildRunner:
                 job.output.append(line)
                 self._events.put(('line', job, line))
             try:
-                rc = job.func(job, emit)
-                job.returncode = 0 if rc is None else int(rc)
+                if job.cancelled:
+                    job.returncode = -2
+                else:
+                    rc = job.func(job, emit)
+                    job.returncode = 0 if rc is None else int(rc)
             except Exception as e:  # noqa: BLE001
                 job.error = e
                 job.returncode = -1
                 emit(f'[BuildRunner] {job.label} failed: {e}')
             finally:
                 job.finished = time.perf_counter()
-                self._current = None
+                with self._lock:
+                    self._current = None
                 self._events.put(('done', job))
             return
         env = dict(self._env)
-        env.update({k: str(v) for k, v in job.env_extra.items()})
+        for k, v in job.env_extra.items():
+            kl = k.lower()
+            for existing in [ek for ek in env if ek.lower() == kl and ek != k]:
+                env.pop(existing, None)
+            env[k] = str(v)
         try:
+            with self._lock:
+                if job.cancelled:
+                    job.returncode = -2
+                    return
             popen_kwargs = dict(cwd=job.cwd, env=env, text=True, bufsize=1,
                                 creationflags=CREATE_NO_WINDOW if sys.platform == 'win32' else 0)
             if self._capture:
                 popen_kwargs.update(stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                     encoding='utf-8', errors='replace')
-            self._proc = subprocess.Popen(job.args, **popen_kwargs)
+            proc = subprocess.Popen(job.args, **popen_kwargs)
             if self._job_obj:
-                self._job_obj.assign(self._proc.pid)
-            if self._capture and self._proc.stdout is not None:
+                self._job_obj.assign(proc.pid)
+            cancelled_early = False
+            with self._lock:
+                self._proc = proc
+                cancelled_early = job.cancelled
+            if cancelled_early:
+                if self._job_obj is not None:
+                    self._job_obj.terminate()
                 try:
-                    for line in iter(self._proc.stdout.readline, ''):
+                    proc.kill()
+                except Exception:  # noqa: BLE001
+                    pass
+            if self._capture and proc.stdout is not None:
+                try:
+                    for line in iter(proc.stdout.readline, ''):
                         job.output.append(line)
                         self._events.put(('line', job, line))
                 except (ValueError, OSError):
                     pass
-            job.returncode = self._proc.wait()
+            job.returncode = proc.wait()
         except Exception as e:  # noqa: BLE001
             job.returncode = -1
             msg = f'[BuildRunner] failed to run {job.args[0] if job.args else "?"}: {e}\n'
@@ -1388,12 +1502,13 @@ class BuildRunner:
             self._events.put(('line', job, msg))
         finally:
             job.finished = time.perf_counter()
-            p = self._proc
+            with self._lock:
+                p = self._proc
+                self._proc = None
+                self._current = None
             if p is not None and p.stdout is not None:
                 try:
                     p.stdout.close()
                 except Exception:  # noqa: BLE001
                     pass
-            self._proc = None
-            self._current = None
             self._events.put(('done', job))

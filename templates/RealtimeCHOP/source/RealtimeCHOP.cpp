@@ -10,6 +10,13 @@
 namespace {
 bool g_cpuOk = true;        // probed once per process in FillCHOPPluginInfo
 using clk = std::chrono::steady_clock;
+
+// Guard against transient NaN / +inf / absurd cook rates reported by TouchDesigner (a bad
+// declared sampleRate can make downstream Trail CHOPs attempt enormous allocations).
+double sanitizedCookRate(double r) noexcept
+{
+	return (std::isfinite(r) && r >= 1.0 && r <= 1000.0) ? r : 60.0;
+}
 }
 
 extern "C"
@@ -83,7 +90,7 @@ RealtimeCHOP::getOutputInfo(CHOP_OutputInfo* info, const OP_Inputs* inputs, void
 	info->numSamples = 1;
 	info->startIndex = 0;
 	const OP_TimeInfo* ti = inputs->getTimeInfo();
-	info->sampleRate = static_cast<float>(ti && ti->rate > 0.0 ? ti->rate : 60.0);
+	info->sampleRate = static_cast<float>(ti ? sanitizedCookRate(ti->rate) : 60.0);
 	return true;
 }
 
@@ -100,7 +107,7 @@ RealtimeCHOP::execute(CHOP_Output* output, const OP_Inputs* inputs, void*)
 	++myExecuteCount;
 	if (!output || !output->channels) return;
 	if (!myCpuOk) {                                     // no AVX2: silence, and getErrorString says why
-		for (int c = 0; c < output->numChannels; ++c) std::memset(output->channels[c], 0, output->numSamples * sizeof(float));
+		for (int c = 0; c < output->numChannels; ++c) std::memset(output->channels[c], 0, static_cast<size_t>(output->numSamples) * sizeof(float));
 		return;
 	}
 	const auto t0 = clk::now();
@@ -119,7 +126,16 @@ RealtimeCHOP::execute(CHOP_Output* output, const OP_Inputs* inputs, void*)
 	rt::Job& job = myRunner.jobSlot();
 	job.seq = ++mySeq;
 	const OP_TimeInfo* ti = inputs->getTimeInfo();
-	job.dtMs = (ti && ti->deltaMS > 0.0 && ti->deltaMS < 5000.0) ? ti->deltaMS : 1000.0 / 60.0;
+	const double audioDtMs = (in && std::isfinite(in->sampleRate) && in->sampleRate >= 1000.0 && n > 0)
+		? (1000.0 * static_cast<double>(n) / in->sampleRate) : 0.0;
+	if (audioDtMs > 0.0 && audioDtMs < 5000.0) {
+		// Audio-time ballistics: follow the actual audio duration of the incoming timeslice so
+		// attack/release remain accurate under TouchDesigner frame drops.
+		job.dtMs = audioDtMs;
+	} else {
+		job.dtMs = (ti && std::isfinite(ti->deltaMS) && ti->deltaMS > 0.0 && ti->deltaMS < 5000.0)
+			? ti->deltaMS : (1000.0 / 60.0);
+	}
 	job.reset = myResetPending;
 	myResetPending = false;
 	job.params.peak = p.mode == Parameters::Mode::Peak;

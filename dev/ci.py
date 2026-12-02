@@ -113,12 +113,13 @@ def _default_samples_dir():
     return os.path.join(installs[0][1], 'Samples', 'CPlusPlus') if installs else ''
 
 
-def build_project(runner, project_dir, name, family, build_dir='build'):
+def build_project(runner, project_dir, name, family, build_dir='build', config='Release',
+                  warnings_strict=False, asan=False, extra_cmake_args=()):
     """cmake -B <build_dir> -G Ninja (PLUGIN_BUILDER_DIR=ROOT) then ninja -C <build_dir>.
 
     Deploy dir is a throwaway __deploy__ under the project so CI never touches a real
     __Plugins__ next to the user's .toe. On failure, prints parse_diagnostics rows and
-    raises; on success asserts <build_dir>/bin/Release/<name>.dll exists.
+    raises; on success asserts <build_dir>/bin/<config>/<name>.dll exists.
 
     2.2.1: an EXISTING project (--project) is built in its own build/ci tree. Configuring the project's
     real build/ with -DPLUGIN_DIR=__deploy__ wrote that into its CMake cache, so every later standalone
@@ -127,44 +128,57 @@ def build_project(runner, project_dir, name, family, build_dir='build'):
     """
     samples = _default_samples_dir()
     cfg_args = ['cmake', '-B', build_dir, '-G', 'Ninja', f'-DPLUGIN_BUILDER_DIR={ROOT}',
-                f'-DPLUGIN_DIR={project_dir}/__deploy__', '-DCMAKE_BUILD_TYPE=Release',
+                f'-DPLUGIN_DIR={project_dir}/__deploy__', f'-DCMAKE_BUILD_TYPE={config}',
                 '-DCMAKE_EXPORT_COMPILE_COMMANDS=ON']
+    if warnings_strict:
+        cfg_args.append('-DTD_PLUGIN_WARNINGS=ON')
+    if asan:
+        cfg_args.append('-DTD_PLUGIN_ASAN=ON')
+    if extra_cmake_args:
+        cfg_args.extend(extra_cmake_args)
     if os.path.isdir(samples):
         cfg_args.append(f'-DTD_SAMPLES_DIR={samples}')
-    j = run_job(runner, core.BuildJob('configure', cfg_args, project_dir, label=f'configure {name}'))
+    j = run_job(runner, core.BuildJob('configure', cfg_args, project_dir, label=f'configure {name} [{config}]'))
     if not j.ok:
         for d in core.parse_diagnostics(j.output):
             log(f"  {d['severity']}: {d['file']}({d['line']}): {d['message']}")
-        raise RuntimeError(f'configure failed for {name} (exit {j.returncode})')
-    j = run_job(runner, core.BuildJob('build', ['ninja', '-C', build_dir], project_dir, label=f'build {name}'))
+        raise RuntimeError(f'configure failed for {name} [{config}] (exit {j.returncode})')
+    j = run_job(runner, core.BuildJob('build', ['ninja', '-C', build_dir], project_dir, label=f'build {name} [{config}]'))
     diags = core.parse_diagnostics(j.output)
     errors, warnings = core.summarize_diagnostics(diags)
     for d in diags:
         log(f"  {d['severity']}: {d['file']}({d['line']}): {d['code']} {d['message']}")
     if not j.ok:
-        raise RuntimeError(f'build failed for {name} (exit {j.returncode}, {errors} errors)')
-    dll = os.path.join(project_dir, build_dir, 'bin', 'Release', f'{name}.dll')
+        raise RuntimeError(f'build failed for {name} [{config}] (exit {j.returncode}, {errors} errors)')
+    dll = os.path.join(project_dir, build_dir, 'bin', config, f'{name}.dll')
     if not os.path.exists(dll):
         raise RuntimeError(f'{dll} not produced')
-    log(f'OK {name}: {os.path.getsize(dll)} bytes in {j.duration_ms:.0f} ms ({warnings} warnings)')
+    log(f'OK {name} [{config}]: {os.path.getsize(dll)} bytes in {j.duration_ms:.0f} ms ({warnings} warnings)')
     # Projects with td_plugin_add_test targets: run them (timing gates labelled "perf" excluded).
     if os.path.exists(os.path.join(project_dir, build_dir, 'CTestTestfile.cmake')):
         t = run_job(runner, core.BuildJob('test', ['ctest', '--test-dir', build_dir, '--output-on-failure', '-LE', 'perf'],
-                                          project_dir, label=f'ctest {name}'))
+                                          project_dir, label=f'ctest {name} [{config}]'))
         tail = ''.join(t.output[-3:]).strip().replace('\n', ' | ')
         if not t.ok:
-            raise RuntimeError(f'ctest failed for {name} (exit {t.returncode}): {tail}')
-        log(f'   tests OK {name}: {tail[-120:]}')
+            raise RuntimeError(f'ctest failed for {name} [{config}] (exit {t.returncode}): {tail}')
+        log(f'   tests OK {name} [{config}]: {tail[-120:]}')
 
 
 def main():
     """Run unit tests, scaffold all templates, optionally configure+build targets."""
     ap = argparse.ArgumentParser()
-    ap.add_argument('--all', action='store_true', help='build every non-CUDA template')
+    ap.add_argument('--all', action='store_true', help='build every non-CUDA template (plus CUDA with --cuda)')
+    ap.add_argument('--cuda', action='store_true', help='include CUDA templates (requires CUDA Toolkit)')
+    ap.add_argument('--template', action='append', default=[], help='specific template name(s) to build')
+    ap.add_argument('--config', action='append', choices=['Release', 'Debug', 'RelWithDebInfo'], default=[],
+                    help='CMake build configuration(s) to build (repeatable; default Release)')
+    ap.add_argument('--warnings', action='store_true', help='pass -DTD_PLUGIN_WARNINGS=ON (/W4 /permissive-)')
+    ap.add_argument('--asan', action='store_true', help='pass -DTD_PLUGIN_ASAN=ON (Debug AddressSanitizer)')
     ap.add_argument('--no-build', action='store_true')
     ap.add_argument('--project', action='append', default=[], help='existing plugin project dir to build')
     ap.add_argument('--keep', action='store_true', help='keep the temporary scaffold directory')
     args = ap.parse_args()
+    configs = args.config or ['Release']
 
     log('unit tests')
     suite = unittest.defaultTestLoader.discover(os.path.join(ROOT, 'tests'))
@@ -197,23 +211,39 @@ def main():
                                   capture_output=True)
         runner.start()
         try:
-            targets = [s for s in scaffolded if ('cuda' not in s[3].get('features', []))]
-            if not args.all:
-                targets = [s for s in targets if s[0] == 'BasicCHOP']
+            if args.template:
+                wanted = set(args.template)
+                targets = [s for s in scaffolded if s[0] in wanted]
+                missing = wanted - {s[0] for s in targets}
+                if missing:
+                    log(f'ERROR: unknown template(s): {", ".join(sorted(missing))}')
+                    return 2
+            elif args.all:
+                targets = [s for s in scaffolded if (args.cuda or 'cuda' not in s[3].get('features', []))]
+            elif args.cuda:
+                targets = [s for s in scaffolded if 'cuda' in s[3].get('features', [])]
+            else:
+                targets = [s for s in scaffolded if s[0] == 'BasicCHOP']
             for tname, pname, pdir, meta in targets:
-                try:
-                    build_project(runner, pdir, pname, meta['family'])
-                except Exception as e:  # noqa: BLE001
-                    log(f'FAILED {pname}: {e}')
-                    rc = 1
+                for cfg in configs:
+                    bdir = 'build' if (len(configs) == 1 and cfg == 'Release') else f'build_{cfg}'
+                    try:
+                        build_project(runner, pdir, pname, meta['family'], build_dir=bdir, config=cfg,
+                                      warnings_strict=args.warnings, asan=args.asan)
+                    except Exception as e:  # noqa: BLE001
+                        log(f'FAILED {pname} [{cfg}]: {e}')
+                        rc = 1
             for pdir in args.project:
                 pdir = os.path.abspath(pdir)
                 m = core.read_plugin_manifest(pdir) or {'name': os.path.basename(pdir), 'family': '?'}
-                try:
-                    build_project(runner, pdir, m['name'], m['family'], build_dir=os.path.join('build', 'ci'))
-                except Exception as e:  # noqa: BLE001
-                    log(f'FAILED {pdir}: {e}')
-                    rc = 1
+                for cfg in configs:
+                    bdir = os.path.join('build', 'ci') if (len(configs) == 1 and cfg == 'Release') else os.path.join('build', f'ci_{cfg}')
+                    try:
+                        build_project(runner, pdir, m['name'], m['family'], build_dir=bdir, config=cfg,
+                                      warnings_strict=args.warnings, asan=args.asan)
+                    except Exception as e:  # noqa: BLE001
+                        log(f'FAILED {pdir} [{cfg}]: {e}')
+                        rc = 1
         finally:
             runner.shutdown()
     if not args.keep:
