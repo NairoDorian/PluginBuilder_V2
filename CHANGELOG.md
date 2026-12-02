@@ -10,6 +10,58 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ---
 
+## [2.4.0] - 2026-12-02
+
+Live TouchDesigner 2025.33230 + `TD_MCP` 1.20.0 audit of the `.tox` / `.toe` binary internals (`PluginBuilder_V2.tox`,
+`dev/dev.toe`, `SetSettings.toe`, and `Plugin_FFT.toe`). See `../TD_MCP_LIVE_AUDIT_2026-12-02.md`.
+
+### Fixed
+- **Per-frame idle Python overhead in `PluginBuilder_V2.tox` (`builder/execute_output`).** The V1-era Execute DAT still
+  ran `onFrameStart` → `CheckAndPrintOutput()` every frame (measured live at 60 calls/sec while idle), completely
+  defeating `PluginBuilderExt._poll()`'s self-disarming loop. `execute_output` now disables `framestart`/`frameend` (0
+  idle Python calls/sec) and enables `exit` (`onExit` calls `parent(2).close_subprocess()`).
+- **Full-repository recursive scans & wrong watch column (`builder/folder_bin`, `source/sync/folder_source`, `select_*`).**
+  Both Folder DATs left `rootfolder` empty and recursively scanned the entire project tree (`.git/`, `Backup/`,
+  `build/`, `3rdParty/`), while `folder_bin` watched `dateaccessedcol` (disabled by default on Windows NTFS) and matched
+  extensionless files (`COPYING`, `VERSION`), and both Select DATs ran unescaped `re.match(...)` on Windows paths.
+  `folder_bin` now scopes to `CurrentBinDir` (gated by `CurrentBinDirExists`), watches `datemodifiedcol` + `sizecol`,
+  and `select_current_bin` filters `.lower().endswith('.dll')`. `folder_source` scopes to `SourceDir` (gated by
+  `SourceDirExists`) with source extensions (`h hpp hxx c cc cpp cxx cu cuh inl json`), and `select_source` filters
+  without regex.
+- **Underscore & subdirectory filename corruption in source sync (`source/sync/replicator1_callbacks`).** The V1
+  expression `me.name.replace('_', '.')` corrupted any source file containing an underscore (`my_helper.h` →
+  `my.helper.h`) and broke subdirectories (`sub/nested_file.cpp`). Replicants now store their exact relative path
+  (`c.store('relpath', rel)`) and bind `par.file` to `f"{parent(2).SourceDir}/{me.fetch('relpath', '')}"` — live-verified
+  with both `my_helper.h` and `sub/nested_file.cpp`.
+- **First-run `settings.ini` directory creation bug (`get_settings_path` in `.tox`, `dev/dev.toe`, `SetSettings.toe`).**
+  `os.makedirs(os.path.dirname(settings_dir), exist_ok=True)` created `IntentDev/` instead of `IntentDev/PluginBuilder/`.
+  Now uses `%APPDATA%` with `os.makedirs(settings_dir, exist_ok=True)`. `get_ext_path` now guards empty/malformed
+  settings and normalizes Windows slashes.
+- **Extension initialization re-entrancy & load-time file-watch storms (`source/PluginBuilderExt.py`).** Avoided reading
+  `CMakeListsDat.text` during `__init__` (which triggered `tdError: Cannot use an extension during its initialization`),
+  added `_watches_ready` + `_last_cmake_text` to ignore project-load `syncfile` bursts until `RefreshDats()` settles,
+  and guarded empty `Pluginname` in `CMakeListsPath`/`SourceDir`/`CurrentBinDir`.
+- **Animated mirrored parameter enable-sync churn (`source/PluginBuilderExt.py`).** Live TD probing showed expressions on
+  continuous mirrored parameters (e.g. `Warp`) queued `_schedule_enable_sync()` 60+ times/sec. `OnParValueChange` now
+  throttles enable-sync to 0.5 s for `EXPRESSION`/`EXPORT` continuous parameters while keeping 2-frame sync for
+  interactive edits and discrete parameters (`Toggle`, `Menu`, `StrMenu`, `Int`, `Pulse`).
+- **Orphaned empty `Custom` page & missing `Refreshcustompars` pulse (`source/PluginBuilderExt.py`).**
+  `sync_custom_parameters()` now drops an empty `Custom` tab when the plugin defines its own named pages, and
+  `_ensure_status_pars()` creates the `Refreshcustompars` pulse on the `Status` page.
+- **Stale `dev/dev.toe`, dead `master_source1` bloat, and embedded machine paths.** Rebuilt `dev/dev.toe` from 2024 V1
+  to 2025.33230 V2.4.0, linked `PluginBuilderCore` & `ParamGen` DATs + `build_errors` tableDAT inside `builder/`, cleared
+  10 KB of dead 2023 code in `master_source1`, updated `dev/deploy.py`, and sanitized embedded `builder/settings` text in
+  `PluginBuilder_V2.tox`, `dev/dev.toe`, and `SetSettings.toe` offline via `TD_MCP` `toe_writer`.
+
+### Verified
+- Live TouchDesigner 2025.33230 via `TD_MCP` 1.20.0: `PluginBuilder_V2.tox` reports **0 errors, 0 warnings**, `health`
+  `clean=true` (`0 cooked during check`), `validate_network` `0 issues`, **0 idle `CheckAndPrintOutput` calls/sec**,
+  underscore + nested source replication verified (`my_helper.h` & `sub/nested_file.cpp`), and zero leaked user paths in
+  `.tox`/`.toe` files via `toe_reader`.
+- Headless unit tests: **68/68 OK** (`-W error::ResourceWarning`); `dev/ci.py --all --cuda`: **9/9 templates, 0 warnings**.
+
+---
+
 ## [2.3.0] - 2026-12-02
 
 Full upstream & reference-project sync and audit (`../UPSTREAM_AND_AUDIT_2026-12-02.md`), incorporating findings from

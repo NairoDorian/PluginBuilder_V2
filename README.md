@@ -20,12 +20,12 @@ V2 compiles against the **CHOP API 10 / Common API 3** headers of TouchDesigner 
 synced from the installed `Samples/CPlusPlus` by `dev/sync_templates.py`; see `include/sdk_versions.json`) and
 warns when the running TouchDesigner ships a different SDK version.
 
-> **Release status (2.3.0, 2026-12-02).** `PluginBuilder_V2.tox` is the component to use (the extension loads
-> `source/*.py` directly from `PluginBuilderDir/source` on disk, so Python updates take effect immediately; run
-> `dev/deploy.py` inside `dev/dev.toe` on your next TouchDesigner session to refresh the embedded fallback DATs inside
-> the `.tox`). The Python, CMake and templates are covered by 63 unit tests and GitHub Actions CI, all 9 templates
-> (including `CudaTOP` and `CudaPOP` on CUDA 13.5) build warning-free on MSVC 19.52, and the `Plugin_FFT` cross-repo
-> build + `ctest` pass with 0 warnings. License: MIT ([`LICENSE`](LICENSE)); vendored third-party material:
+> **Release status (2.4.0, 2026-12-02).** `PluginBuilder_V2.tox`, `dev/dev.toe`, and `SetSettings.toe` are freshly
+> rebuilt and live-verified on TouchDesigner 2025.33230 (0 errors, 0 warnings, 0 idle per-frame Python overhead,
+> scoped folder watches, underscore/subdirectory source sync, and sanitized placeholder `settings` DATs). The Python,
+> CMake and templates are covered by 68 unit tests and GitHub Actions CI, all 9 templates (including `CudaTOP` and
+> `CudaPOP` on CUDA 13.5) build warning-free on MSVC 19.52, and the `Plugin_FFT` cross-repo build + `ctest` pass with
+> 0 warnings. License: MIT ([`LICENSE`](LICENSE)); vendored third-party material:
 > [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
 
 ## Requirements
@@ -69,7 +69,7 @@ warns when the running TouchDesigner ships a different SDK version.
    menu entries, labels and ranges appear without restarting TouchDesigner. Custom parameters are mirrored onto
    the COMP with their original pages and BIND expressions.
 6. **Status** page: `Build Status`, `Last Build`, `Loaded DLL`, `Cancel Build` (kills the whole build process
-   tree), `Clean Build Dir`, `Force Reload Plugin`, `Run Tests (ctest)`, `Generate Parameters (parameters.json)`
+   tree), `Clean Build Dir`, `Force Reload Plugin`, `Refresh Custom Parameters`, `Run Tests (ctest)`, `Generate Parameters (parameters.json)`
    (ParamGen) and `Bake for Performance` (a standalone `cplusplus` node with constant parameters, for shows). Compiler diagnostics are parsed into `builder/build_errors`
    (severity, file, line, code, message) and the first error is shown as a COMP error.
 7. **Install Plugin** copies `__Plugins__/<Name>/` to `Documents/Derivative/Plugins/<Name>/`.

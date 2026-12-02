@@ -23,7 +23,12 @@ PluginBuilderComp = op('PluginBuilder')
 # 1. Verify that the extension/support DATs are linked to the source files on disk.
 #    Stale embedded DATs are the classic "code changed but .tox still runs old logic"
 #    failure; syncfile=True forces a re-read from the linked path before save.
-expected = {'PluginBuilderExt': 'PluginBuilderExt.py', 'PluginBuilderCore': 'PluginBuilderCore.py', 'CMakeBlocks': 'CMakeBlocks.py'}
+expected = {
+    'PluginBuilderExt': 'PluginBuilderExt.py',
+    'PluginBuilderCore': 'PluginBuilderCore.py',
+    'CMakeBlocks': 'CMakeBlocks.py',
+    'ParamGen': 'ParamGen.py',
+}
 problems = []
 for dat_name, file_name in expected.items():
     dat = PluginBuilderComp.op(dat_name) or PluginBuilderComp.op(f'builder/{dat_name}')
@@ -40,17 +45,6 @@ for dat_name, file_name in expected.items():
 for p in problems:
     print('[Deploy] WARNING:', p)
 
-# Optional: sync ParamGen DAT if this .toe embeds one (otherwise PluginBuilderExt loads source/ParamGen.py from disk).
-pg_dat = PluginBuilderComp.op('ParamGen') or PluginBuilderComp.op('builder/ParamGen')
-if pg_dat is not None:
-    pg_file = getattr(pg_dat.par, 'file', None)
-    if pg_file is None or not str(pg_file.eval()).replace('\\', '/').endswith('source/ParamGen.py'):
-        print(f'[Deploy] WARNING: optional DAT ParamGen is not linked to source/ParamGen.py (par.file = {pg_file.eval() if pg_file else None})')
-    try:
-        pg_dat.par.syncfile = True
-    except Exception:  # noqa: BLE001
-        pass
-
 # 2. Reset creation parameters to defaults
 #    EnableCreatePars() re-enables the create UI (create_plugin disables it outside DevMode);
 #    status pars are cleared so the shipped .tox opens clean.
@@ -64,10 +58,27 @@ for name in ('Buildstatus', 'Lastbuild', 'Loadeddll'):
     if hasattr(PluginBuilderComp.par, name):
         setattr(PluginBuilderComp.par, name, '')
 PluginBuilderComp.op('CMakeLists').text = ''
+master_src = PluginBuilderComp.op('source/sync/master_source1')
+if master_src is not None:
+    master_src.text = ''
 errors_dat = PluginBuilderComp.op('builder/build_errors')
+if errors_dat is None:
+    builder_comp = PluginBuilderComp.op('builder')
+    if builder_comp is not None:
+        try:
+            errors_dat = builder_comp.create(tableDAT, 'build_errors')
+            errors_dat.nodeX, errors_dat.nodeY = 200, -175
+        except Exception:  # noqa: BLE001
+            errors_dat = None
 if errors_dat is not None:
     errors_dat.clear()
+    errors_dat.appendRow(['severity', 'file', 'line', 'col', 'code', 'message'])
 PluginBuilderComp.unstore('PB_mirror_pages')
+
+settings_dat = PluginBuilderComp.op('builder/settings')
+if settings_dat is not None and ('Users\\' in settings_dat.text or 'Users/' in settings_dat.text):
+    print('[Deploy] NOTE: builder/settings contains local machine paths (syncfile=on); '
+          'sanitize embedded text offline before public release.')
 
 # 3. Strip bytecode caches next to the sources
 #    project.folder is the dev .toe's directory; its parent is the PluginBuilder_V2 repo root.

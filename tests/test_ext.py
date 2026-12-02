@@ -524,6 +524,112 @@ class ExtBuildCallbacksTests(unittest.TestCase):
         finally:
             shutil.rmtree(d, ignore_errors=True)
 
+    def test_empty_plugin_name_returns_empty_paths_and_false_exists(self):
+        ext, _mod, _sub, _err, _st, _io, _red = self._make_ext_with_stub_runner()
+        ext.ownerComp.par.Pluginname = types.SimpleNamespace(eval=lambda: '')
+        self.assertEqual(ext.CMakeListsPath, '')
+        self.assertFalse(ext.CMakeListsExists)
+        self.assertEqual(ext.SourceDir, '')
+        self.assertFalse(ext.SourceDirExists)
+        self.assertEqual(ext.CurrentBinDir, '')
+        self.assertFalse(ext.CurrentBinDirExists)
+
+    def test_ensure_status_pars_creates_refreshcustompars(self):
+        mod = import_ext()
+        owner = FakeOp('PluginBuilder')
+        ext = make_ext(mod, owner)
+        ext._ensure_status_pars()
+        self.assertTrue(hasattr(owner.par, 'Refreshcustompars'))
+        self.assertEqual(owner.par.Refreshcustompars.style, 'Pulse')
+
+    def test_sync_drops_empty_custom_page_when_named_pages_exist(self):
+        mod = import_ext()
+        owner = FakeOp('PluginBuilder')
+        owner.appendCustomPage('Builder')
+        owner.appendCustomPage('Custom')  # orphaned empty Custom page
+        owner._children['plugin_loader'] = make_loader()  # puts Gain/Scale on 'Spectrum'
+        ext = make_ext(mod, owner)
+        ext.sync_custom_parameters(force_rebuild=True)
+        page_names = [pg.name for pg in owner.customPages]
+        self.assertIn('Spectrum', page_names)
+        self.assertNotIn('Custom', page_names)
+
+    def test_animated_continuous_par_throttles_enable_sync(self):
+        mod = import_ext()
+        owner = FakeOp('PluginBuilder')
+        owner.appendCustomPage('Builder')
+        owner._children['plugin_loader'] = make_loader()
+        ext = make_ext(mod, owner)
+        ext.sync_custom_parameters(force_rebuild=True)
+        queued = []
+        mod.run = lambda *a, **k: queued.append((a, k))
+        ext._enable_sync_pending = False
+        ext._last_animated_enable_sync = 0.0
+
+        # Simulate frame-rate expression on continuous Float par Gain
+        owner.par.Gain.mode = ParMode.EXPRESSION
+        ext.OnParValueChange(owner.par.Gain, 0.0)
+        ext._enable_sync_pending = False  # simulate previous pass finishing immediately
+        ext.OnParValueChange(owner.par.Gain, 0.1)
+        ext.OnParValueChange(owner.par.Gain, 0.2)
+        # Only the first frame triggered within ANIMATED_ENABLE_SYNC_INTERVAL
+        self.assertEqual(len(queued), 1)
+
+        # A discrete Menu change still schedules immediately even in EXPRESSION mode
+        owner.par.Scale.mode = ParMode.EXPRESSION
+        ext._enable_sync_pending = False
+        ext.OnParValueChange(owner.par.Scale, 'Linear')
+        self.assertEqual(len(queued), 2)
+
+    def test_load_time_watches_ignored_until_refresh_dats(self):
+        ext, _mod, _sub, _err, _st, _io, _red = self._make_ext_with_stub_runner()
+        compiles = []
+        builds = []
+        ext.compile_plugin = lambda: compiles.append(1)
+        ext.build_plugin = lambda **kw: builds.append(kw)
+        ext.ownerComp.par.Compileonupdate = types.SimpleNamespace(eval=lambda: True)
+        ext.CMakeListsDat = types.SimpleNamespace(text='project(FFT)\n', cook=lambda force=False: None)
+        ext.folder_binDat = None
+        ext.folder_sourceDat = None
+        ext.sync_custom_parameters = lambda: None
+        ext._watches_ready = False
+        ext._last_cmake_text = None
+
+        import tempfile, shutil
+        d = tempfile.mkdtemp()
+        try:
+            proj = os.path.join(d, 'PluginProjects', 'FFT')
+            os.makedirs(proj, exist_ok=True)
+            with open(os.path.join(proj, 'CMakeLists.txt'), 'w', encoding='utf-8') as f:
+                f.write('project(FFT)\n')
+            saved_cwd = os.getcwd()
+            os.chdir(d)
+            try:
+                # Before RefreshDats: ignored!
+                ext.OnSourceUpdate()
+                ext.OnCMakeListsUpdate()
+                self.assertEqual(compiles, [])
+                self.assertEqual(builds, [])
+
+                # RefreshDats settles watches
+                ext.RefreshDats()
+                self.assertTrue(ext._watches_ready)
+
+                # Identical CMakeLists text is skipped
+                ext.OnCMakeListsUpdate()
+                self.assertEqual(builds, [])
+
+                # Real edit after RefreshDats triggers!
+                ext.OnSourceUpdate()
+                ext.CMakeListsDat.text = 'project(FFT)\n# edited\n'
+                ext.OnCMakeListsUpdate()
+                self.assertEqual(len(compiles), 1)
+                self.assertEqual(len(builds), 1)
+            finally:
+                os.chdir(saved_cwd)
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
 
 if __name__ == '__main__':
     unittest.main()

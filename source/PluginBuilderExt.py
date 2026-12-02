@@ -177,6 +177,11 @@ class PluginBuilderExt:
         self._last_synced_sig = None
         self._last_synced_pars = None
         self._enable_sync_pending = False       # one deferred enable/readOnly refresh is queued (coalesced)
+        self._last_animated_enable_sync = 0.0   # throttle enable-sync for expression/export continuous pars
+        self._watches_ready = False             # flipped True once RefreshDats settles initial load
+        # Do NOT read self.CMakeListsDat.text in __init__: cooking CMakeLists evaluates
+        # parent().CMakeListsPath / CMakeListsExists while the extension is still initializing.
+        self._last_cmake_text = None
         self._rebuild_after_current = False
         self._poll_scheduled = False
         self._last_status = ''
@@ -299,6 +304,8 @@ class PluginBuilderExt:
                 page.appendPulse('Cleanbuild', label='Clean Build Dir')
             if 'Reloadplugin' not in existing:
                 page.appendPulse('Reloadplugin', label='Force Reload Plugin (fresh parameter definitions)')
+            if 'Refreshcustompars' not in existing:
+                page.appendPulse('Refreshcustompars', label='Refresh Custom Parameters')
             if 'Runtests' not in existing:
                 page.appendPulse('Runtests', label='Run Tests (ctest)')
             if 'Generateparams' not in existing:
@@ -403,11 +410,12 @@ class PluginBuilderExt:
 
     @property
     def CMakeListsPath(self):
-        return f"{self.working_dir}/CMakeLists.txt"
+        return f"{self.working_dir}/CMakeLists.txt" if self.Pluginname else ''
 
     @property
     def CMakeListsExists(self):
-        return os.path.exists(self.CMakeListsPath)
+        path = self.CMakeListsPath
+        return bool(path) and os.path.exists(path)
 
     @property
     def build_config(self):
@@ -424,7 +432,12 @@ class PluginBuilderExt:
 
     @property
     def SourceDir(self):
-        return f"{self.working_dir}/source"
+        return f"{self.working_dir}/source" if self.Pluginname else ''
+
+    @property
+    def SourceDirExists(self):
+        path = self.SourceDir
+        return bool(path) and os.path.isdir(path)
 
     @property
     def ninja_dir(self):
@@ -440,7 +453,12 @@ class PluginBuilderExt:
 
     @property
     def CurrentBinDir(self):
-        return f"PluginProjects/{self.Pluginname}/build/bin/{self.build_config}"
+        return f"PluginProjects/{self.Pluginname}/build/bin/{self.build_config}" if self.Pluginname else ''
+
+    @property
+    def CurrentBinDirExists(self):
+        path = self.CurrentBinDir
+        return bool(path) and os.path.isdir(path)
 
     @property
     def TDProjectName(self):
@@ -887,6 +905,11 @@ class PluginBuilderExt:
                 except Exception:  # noqa: BLE001
                     pass
                 self._log('Compile', f"build OK in {job.duration_ms:.0f} ms" + (' (no work to do)' if no_work else ''))
+                if self.folder_binDat is not None:
+                    try:
+                        self.folder_binDat.cook(force=True)
+                    except Exception:  # noqa: BLE001
+                        pass
                 if not no_work:
                     self._schedule_copy()
             else:
@@ -1053,6 +1076,9 @@ class PluginBuilderExt:
                     dat.cook(force=True)
                 except Exception:  # noqa: BLE001
                     pass
+        if self.CMakeListsDat is not None:
+            self._last_cmake_text = self.CMakeListsDat.text
+        self._watches_ready = True
         self.sync_custom_parameters()
 
     # ========================================================================================== #
@@ -1410,10 +1436,13 @@ class PluginBuilderExt:
             # here used to bind a single parameter per rebuild until the next fast-path sync).
             self._bind_components(comps, existing, style in ('Pulse', 'Header', 'Header2'))
 
-        # drop mirrored pages that ended up empty (keep 'Custom' for compatibility)
+        # Drop mirrored pages that ended up empty. Keep 'Custom' only if the plugin puts
+        # parameters there or has no other mirrored pages (avoids an orphaned empty 'Custom' tab).
+        target_pages = set(expected.values())
         for page_name in list(mirrored_pages):
             page = self._get_custom_page(self.ownerComp, page_name)
-            if page is not None and page_name != 'Custom' and not list(page.pars):
+            drop_custom = page_name == 'Custom' and bool(target_pages) and 'Custom' not in target_pages
+            if page is not None and not list(page.pars) and (page_name != 'Custom' or drop_custom):
                 try:
                     page.destroy()
                 except Exception:  # noqa: BLE001
@@ -1446,6 +1475,8 @@ class PluginBuilderExt:
     #  that copies just those two attributes from loader to mirror. No per-frame Python when idle. #
     # ------------------------------------------------------------------------------------------ #
     ENABLE_SYNC_DELAY_FRAMES = 2            # the loader cooks with the new value first, then the states are read
+    DISCRETE_ENABLE_STYLES = frozenset(('Toggle', 'Menu', 'StrMenu', 'Int', 'Pulse', 'Momentary'))
+    ANIMATED_ENABLE_SYNC_INTERVAL = 0.5     # seconds: cap enable-sync rate on expression/export continuous pars
 
     def _schedule_enable_sync(self):
         if self._enable_sync_pending:
@@ -1496,12 +1527,24 @@ class PluginBuilderExt:
         if par.name in self.on_par_value_change_map:
             self.on_par_value_change_map[par.name](par.eval(), prev)
         elif self.loader_op is not None and getattr(self.loader_op, 'valid', True):
-            # Any mirrored edit can change which parameters the plugin greys out.
-            self._schedule_enable_sync()
+            pm = _par_mode()
+            mode = getattr(par, 'mode', None)
+            animated = pm is not None and mode in (
+                getattr(pm, 'EXPRESSION', object()),
+                getattr(pm, 'EXPORT', object()),
+            )
+            style = getattr(par, 'style', '')
+            if animated and style not in self.DISCRETE_ENABLE_STYLES:
+                now = time.monotonic()
+                if now - self._last_animated_enable_sync >= self.ANIMATED_ENABLE_SYNC_INTERVAL:
+                    self._last_animated_enable_sync = now
+                    self._schedule_enable_sync()
+            else:
+                # Any interactive or discrete mirrored edit can change which parameters the plugin greys out.
+                self._schedule_enable_sync()
             # A mirrored parameter is BIND-linked to the loader, so the bind already carried the value;
             # writing it again would set the loader parameter twice (two parameter-change cooks).
-            pm = _par_mode()
-            if pm is not None and getattr(par, 'mode', None) == getattr(pm, 'BIND', object()):
+            if pm is not None and mode == getattr(pm, 'BIND', object()):
                 return
             loader_par = getattr(self.loader_op.par, par.name, None)
             if loader_par is not None:
@@ -2006,6 +2049,9 @@ class PluginBuilderExt:
 
     def OnSourceUpdate(self):
         """folder_source DAT callback: a .cpp/.h changed — recompile when Compile On Update is on."""
+        if not getattr(self, '_watches_ready', True):
+            self._debug('Source', 'ignoring load-time source sync before watches settled')
+            return
         if not self.CompileOnUpdate:
             self._debug('Source', 'source changed but Compile On Update is off')
             return
@@ -2017,6 +2063,15 @@ class PluginBuilderExt:
         if not os.path.exists(self.CMakeListsPath):
             self._log('CMake', f"CMakeLists.txt not found at {self.CMakeListsPath}")
             return
+        cur_text = self.CMakeListsDat.text if self.CMakeListsDat is not None else None
+        if not getattr(self, '_watches_ready', True):
+            self._last_cmake_text = cur_text
+            self._debug('CMake', 'ignoring load-time CMakeLists sync before watches settled')
+            return
+        if cur_text is not None and cur_text == getattr(self, '_last_cmake_text', None):
+            self._debug('CMake', 'CMakeLists.txt text unchanged; skipping reconfigure')
+            return
+        self._last_cmake_text = cur_text
         self._log('CMake', "CMakeLists.txt changed, re-running CMake configure...")
         self.build_plugin(then_compile=self.CompileOnUpdate, force=True)
 

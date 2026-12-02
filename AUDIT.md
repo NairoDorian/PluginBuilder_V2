@@ -1,14 +1,15 @@
-# PluginBuilder_V2 — Architecture & Audit (refreshed 2026-12-02 / v2.3.0)
+# PluginBuilder_V2 — Architecture & Audit (refreshed 2026-12-02 / v2.4.0)
 
-> Scope: what the repository contains and does today, verified by the 63-test headless suite
+> Scope: what the repository contains and does today, verified by the 68-test headless suite
 > (`python -W error::ResourceWarning -m unittest discover -s tests -v`), `dev/ci.py --all --cuda`
-> (all 9 templates, 0 warnings), multi-config checks (`Debug`, `RelWithDebInfo`, `Debug+ASAN`, strict `/W4`),
-> and the cross-repo `Plugin_FFT` build + `ctest` on Windows 11 / Visual Studio 2026 (MSVC 19.52.37029) /
-> CMake 4.4.4 / Ninja 1.13.2 / CUDA 13.5.37 / TouchDesigner 2025.33230.
+> (all 9 templates, 0 warnings), live TouchDesigner 2025.33230 verification of `PluginBuilder_V2.tox`,
+> `dev/dev.toe`, `SetSettings.toe`, and `Plugin_FFT.toe` via `TD_MCP` 1.20.0, multi-config checks
+> (`Debug`, `RelWithDebInfo`, `Debug+ASAN`, strict `/W4`), and the cross-repo `Plugin_FFT` build + `ctest`
+> on Windows 11 / Visual Studio 2026 (MSVC 19.52.37029) / CMake 4.4.4 / Ninja 1.13.2 / CUDA 13.5.37 /
+> TouchDesigner 2025.33230.
 >
-> For the full comparative study against upstream (`IntentDev/PluginBuilder`), Derivative's November 2026
-> `CustomOperatorSamples` CMake migration (`cmake-migration` / `CUDA13`), and `EssentiaTD`, see
-> `../UPSTREAM_AND_AUDIT_2026-12-02.md`.
+> For the comparative study against upstream and references, see `../UPSTREAM_AND_AUDIT_2026-12-02.md`;
+> for the live TouchDesigner / `.tox` / `.toe` audit via `TD_MCP`, see `../TD_MCP_LIVE_AUDIT_2026-12-02.md`.
 
 ## 1. Layout
 
